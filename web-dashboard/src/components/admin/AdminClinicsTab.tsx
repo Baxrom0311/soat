@@ -11,7 +11,9 @@ import type {
   SubscriptionStatus,
   SuspensionReason,
 } from '../../api/types';
+import { expectedPaymentFor, isAmountMismatchError } from '../../lib/billing';
 import { ColumnsIcon, PlusIcon } from '../Icons';
+import { fmtDay, roleLabel } from '../../lib/format';
 
 type ColumnKey =
   | 'name'
@@ -75,6 +77,27 @@ const STATUS_LABEL: Record<EffectiveStatus, string> = {
   overdue: "Muddat o'tgan",
 };
 
+const RAW_STATUS_LABEL: Record<SubscriptionStatus, string> = {
+  trial: 'Sinov',
+  active: 'Faol',
+  suspended: "To'xtatilgan",
+};
+
+/**
+ * The statuses the edit row may set for this clinic: its current one, plus suspending
+ * it or lifting the suspension. Deliberately NOT a free trial/active switch. Trial ->
+ * active has a proper path ("Sinovni tugatish", or recording the first payment) that
+ * also stamps paid_until; flipping the raw column instead produced an "active" clinic
+ * with no paid-through date, i.e. one that never comes due. Lifting a suspension goes
+ * back to whichever of the two the clinic was in, told apart by paid_until.
+ */
+function statusChoices(clinic: AdminClinic): SubscriptionStatus[] {
+  if (clinic.subscription_status === 'suspended') {
+    return ['suspended', clinic.billing.paid_until === null ? 'trial' : 'active'];
+  }
+  return [clinic.subscription_status, 'suspended'];
+}
+
 /**
  * Why a clinic is suspended, and it matters operationally: recording a payment lifts a
  * `payment_lapse` suspension by itself, but NEVER a `manual` one — that one needs a
@@ -88,7 +111,7 @@ const SUSPENSION_LABEL: Record<SuspensionReason, string> = {
 
 export function fmtDate(iso: string | null): string {
   if (!iso) return '—';
-  return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  return fmtDay(iso);
 }
 
 function fmtMoney(amount: number | null, currency: string): string {
@@ -175,14 +198,31 @@ function AddAdminModal({ clinic, onClose }: { clinic: AdminClinic; onClose: () =
   );
 }
 
-function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClose: () => void; onSaved: () => void }) {
-  const expected = clinic.billing.effective_price;
-  // Prefilled with what the clinic actually owes for its configured period, so the
-  // normal case is "open, confirm, done" with nothing to type.
-  const [amount, setAmount] = useState(expected === null ? '' : String(expected));
+function PaymentModal({
+  clinic,
+  plans,
+  onClose,
+  onSaved,
+}: {
+  clinic: AdminClinic;
+  plans: Plan[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const configuredPeriod = clinic.billing.billing_period_months;
   // '' == send no period_months at all, i.e. let the server use the clinic's own
   // configured period. An explicit value is a negotiated exception, not the norm.
   const [months, setMonths] = useState('');
+  const selectedPeriod = months === '' ? configuredPeriod : Number(months);
+  // Follows the SELECTED period. It used to stay on the configured period's price, so
+  // picking "12 oy" for a monthly clinic left one month's money in the box and the
+  // header, and a year was granted for it.
+  const expected = expectedPaymentFor(clinic, plans, selectedPeriod);
+  // Prefilled with what the clinic actually owes, so the normal case is "open,
+  // confirm, done" with nothing to type.
+  const [amount, setAmount] = useState(expected === null ? '' : String(expected));
+  // Once the operator has typed a figure, changing the period must not overwrite it.
+  const [amountEdited, setAmountEdited] = useState(false);
   const [note, setNote] = useState('');
   const [history, setHistory] = useState<Payment[]>([]);
   const [error, setError] = useState('');
@@ -191,12 +231,34 @@ function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClo
   // allow_amount_mismatch, which is the only way a part payment gets recorded.
   const [mismatch, setMismatch] = useState('');
   const [busy, setBusy] = useState(false);
-  // A retried/duplicated submit of the SAME attempt (network retry, or a double-click
-  // that slips past the busy-disabled button) must reuse this key so the backend can
-  // dedupe it; a genuinely NEW payment after a successful submit gets a fresh one.
-  // The mismatch re-send deliberately reuses it too: it is the same payment, retried
-  // with permission, not a second one.
-  const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
+  // A retried/duplicated submit of the SAME payment (network retry, or a double-click
+  // that slips past the busy-disabled button) must reuse its key so the backend can
+  // dedupe it. The mismatch re-send reuses it too: same amount and period, retried
+  // with permission. But the key belongs to the figures, not to the form: once the
+  // amount or period is edited it is a different payment, and sending the old key made
+  // the server answer with the ORIGINAL payment -- "saved" for a figure never stored.
+  // Every distinct payment keeps its key for as long as the form is open -- not just
+  // the latest one. Otherwise: submit A (response lost, but stored), try B, go back to
+  // A, and A went out under a fresh key and was recorded twice.
+  const idempotency = useRef<Map<string, string>>(new Map());
+  function idempotencyKeyFor(signature: string): string {
+    let key = idempotency.current.get(signature);
+    if (key === undefined) {
+      key = crypto.randomUUID();
+      idempotency.current.set(signature, key);
+    }
+    return key;
+  }
+
+  function changeMonths(value: string) {
+    setMonths(value);
+    // An affirmation given for one period says nothing about another.
+    setMismatch('');
+    if (!amountEdited) {
+      const next = expectedPaymentFor(clinic, plans, value === '' ? configuredPeriod : Number(value));
+      setAmount(next === null ? '' : String(next));
+    }
+  }
 
   async function loadHistory() {
     try {
@@ -219,19 +281,32 @@ function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClo
         amount: Number(amount),
         ...(months === '' ? {} : { period_months: Number(months) }),
         note: note || undefined,
-        idempotency_key: idempotencyKey,
+        idempotency_key: idempotencyKeyFor(
+          // The period as months, so "clinic setting" and the same length chosen
+          // explicitly are one payment, not two.
+          `${Number(amount)}|${months === '' ? clinic.billing.billing_period_months : Number(months)}`
+        ),
         ...(allowMismatch ? { allow_amount_mismatch: true } : {}),
       });
       setNote('');
       setMismatch('');
-      setIdempotencyKey(crypto.randomUUID());
+      idempotency.current.clear();
       await loadHistory();
       onSaved();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 422) {
+      if (err instanceof ApiError && isAmountMismatchError(err.status, err.message)) {
         // The server's own message names the expected figure — show it verbatim rather
-        // than paraphrasing a number we'd have to recompute client-side.
+        // than paraphrasing a number we'd have to recompute client-side. ONLY this 422
+        // gets the "record anyway" prompt: any other one is a malformed field, and
+        // re-sending it with allow_amount_mismatch would just fail again.
         setMismatch(err.message);
+      } else if (!(err instanceof ApiError) || err.status >= 500) {
+        // No usable answer: the payment may or may not have been stored. Say so and
+        // show the current history, so a retry is a decision and not a reflex.
+        setError(
+          "Javob olinmadi — to'lov qayd etilgan bo'lishi ham mumkin. Qayta yuborishdan oldin quyidagi to'lovlar tarixini tekshiring."
+        );
+        await loadHistory();
       } else {
         setError(err instanceof ApiError ? err.message : 'Server bilan aloqa xato');
       }
@@ -253,7 +328,7 @@ function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClo
           To'langan sana: <strong>{fmtDate(clinic.billing.paid_until)}</strong> · Holat:{' '}
           {STATUS_LABEL[clinic.billing.effective_status]} · Kutilgan summa:{' '}
           <strong>{fmtMoney(expected, clinic.billing.currency)}</strong> (
-          {periodLabel(clinic.billing.billing_period_months)})
+          {periodLabel(selectedPeriod)})
         </p>
         <form className="auth-form" onSubmit={handleSubmit}>
           <label htmlFor="pay-amount">Summa (so'm)</label>
@@ -265,12 +340,13 @@ function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClo
             value={amount}
             onChange={(e) => {
               setAmount(e.target.value);
+              setAmountEdited(true);
               // Editing the figure invalidates any affirmation given for the old one.
               setMismatch('');
             }}
           />
           <label htmlFor="pay-months">Davr</label>
-          <select id="pay-months" value={months} onChange={(e) => setMonths(e.target.value)}>
+          <select id="pay-months" value={months} onChange={(e) => changeMonths(e.target.value)}>
             <option value="">
               Klinika sozlamasi bo'yicha ({periodLabel(clinic.billing.billing_period_months)})
             </option>
@@ -282,7 +358,10 @@ function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClo
 
           {mismatch && (
             <div className="mismatch-box">
-              <p className="mismatch-box__msg">{mismatch}</p>
+              {/* The server's sentence ends with an instruction meant for an API
+                  client ("send allow_amount_mismatch=true"); the buttons below are
+                  that instruction, so the operator is not shown the field name. */}
+              <p className="mismatch-box__msg">{mismatch.replace(/\s*Qasddan[^]*$/, '')}</p>
               <p className="mismatch-box__ask">
                 Shunga qaramay <strong>{fmtMoney(Number(amount), clinic.billing.currency)}</strong>{' '}
                 summasi qayd etilsinmi? (qismiy yoki kelishilgan to'lov)
@@ -301,7 +380,10 @@ function PaymentModal({ clinic, onClose, onSaved }: { clinic: AdminClinic; onClo
                   type="button"
                   onClick={() => {
                     setMismatch('');
-                    if (expected !== null) setAmount(String(expected));
+                    if (expected !== null) {
+                      setAmount(String(expected));
+                      setAmountEdited(false);
+                    }
                   }}
                 >
                   Yo'q, kutilgan summaga qaytar
@@ -400,7 +482,7 @@ function ClinicStaffModal({ clinic, onClose }: { clinic: AdminClinic; onClose: (
           <p className="form-error">{loadError}</p>
         ) : (
           <div className="pay-history-wrap">
-            <table className="pay-history">
+            <table className="pay-history pay-history--wrap">
               <thead>
                 <tr>
                   <th>Ism</th>
@@ -414,7 +496,7 @@ function ClinicStaffModal({ clinic, onClose }: { clinic: AdminClinic; onClose: (
                   <tr key={s.id}>
                     <td data-label="Ism">{s.name}</td>
                     <td data-label="Email">{s.email}</td>
-                    <td data-label="Rol">{s.role}</td>
+                    <td data-label="Rol">{roleLabel(s.role)}</td>
                     <td data-label="Amal">
                       <button
                         className="btn btn-ghost btn-sm"
@@ -582,9 +664,14 @@ export function AdminClinicsTab() {
     }
     setEditBusy(true);
     try {
+      // Only when the operator actually changed it. Sent on every save, it re-asserted
+      // whatever status this (possibly stale) list was loaded with -- renaming a clinic
+      // from an old tab could put a paying clinic back on trial, or lift a suspension.
+      const original = clinics.find((c) => c.id === clinicId);
+      const statusChanged = original !== undefined && editStatus !== original.subscription_status;
       await api.updateAdminClinic(clinicId, {
         name: editName,
-        subscription_status: editStatus,
+        ...(statusChanged ? { subscription_status: editStatus } : {}),
         // plan: empty select clears the plan, otherwise assign it
         ...(editPlan === '' ? { clear_plan: true } : { plan_id: Number(editPlan) }),
         // custom price: empty input clears the override, otherwise set it
@@ -755,10 +842,17 @@ export function AdminClinicsTab() {
                       <label className="edit-field">
                         <span className="edit-field__label">Holat</span>
                         <select className="bind-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value as SubscriptionStatus)}>
-                          <option value="trial">Sinov</option>
-                          <option value="active">Faol</option>
-                          <option value="suspended">To'xtatilgan</option>
+                          {statusChoices(c).map((s) => (
+                            <option key={s} value={s}>
+                              {RAW_STATUS_LABEL[s]}
+                            </option>
+                          ))}
                         </select>
+                        {c.subscription_status === 'trial' && (
+                          <span className="edit-field__hint">
+                            Faol holatga o'tkazish: "Sinovni tugatish" tugmasi yoki to'lov qaydi.
+                          </span>
+                        )}
                       </label>
 
                       <label className="edit-field">
@@ -873,7 +967,7 @@ export function AdminClinicsTab() {
                 </tr>
               ) : (
                 <tr key={c.id}>
-                  {visibleCols.name && <td data-label="Nomi">{c.name}</td>}
+                  {visibleCols.name && <td data-label="Nomi" className="cell-wrap">{c.name}</td>}
                   {visibleCols.status && (
                     <td data-label="Obuna">
                       <div className="billing-cell">
@@ -987,6 +1081,7 @@ export function AdminClinicsTab() {
       {payModal && (
         <PaymentModal
           clinic={payModal}
+          plans={plans}
           onClose={() => setPayModal(null)}
           onSaved={() => {
             load();

@@ -18,17 +18,30 @@ import 'splash/video_splash_screen.dart';
 import 'theme/app_icons.dart';
 import 'theme/tokens.dart';
 
-/// Lets the Windows close button show its dialog over whatever screen is open.
+/// Lets the desk builds' close button show its dialog over whatever screen is
+/// open.
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (isDesktop) {
-    await DesktopWindow(navigatorKey).init();
+    // Set up before the first frame, but never *awaited* before it.
+    //
+    // The Linux runner shows its window on Flutter's first frame
+    // (linux/runner/my_application.cc), so anything awaited ahead of runApp()
+    // holds the window back entirely. That is not theoretical: on a ward PC
+    // with no sound card, GStreamer never returns from loading the chime, and
+    // the app ran for minutes with no window and nothing in the log. macOS had
+    // the same shape of problem with its notification-permission dialog.
+    //
+    // The backend is registered synchronously, so a call arriving in the first
+    // seconds still reaches the alarm; DesktopAlarm.start waits for the sound
+    // itself.
     final alarm = DesktopAlarm();
-    await alarm.init();
     AlarmService.instance.backend = alarm;
     desktopAlarm = alarm;
+    unawaited(alarm.init());
+    unawaited(DesktopWindow(navigatorKey).init());
   }
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   SystemChrome.setSystemUIOverlayStyle(
@@ -53,6 +66,18 @@ class _NurseCallAppState extends State<NurseCallApp> {
   late final WearService _wear;
   String? _watchToken;
   Timer? _watchRetry;
+  bool _wasSignedIn = false;
+
+  /// What the watch should hold for the current session; null for the demo
+  /// and for nobody. See [watchTokenFor].
+  String? get _tokenForWatch {
+    final session = _sessions.session;
+    return watchTokenFor(
+      accessToken: session?.accessToken,
+      isGuest: session?.isGuest ?? false,
+    );
+  }
+
   bool _splashDone = false;
 
   @override
@@ -74,16 +99,26 @@ class _NurseCallAppState extends State<NurseCallApp> {
       onSnapshot: _push.reconcile,
     );
     _sessions.beforeSignOut = () async {
+      // Read before anything is cleared: only a real session was ever handed
+      // to the watch, so only a real session is taken back from it. Leaving
+      // the demo must not sign out a watch a nurse is wearing.
+      final watchHadSession = _tokenForWatch != null && !isDesktop;
       _watchToken = null;
       _feed.reset();
-      await Future.wait([_push.unregister(), _wear.signOutWatch()]);
+      await Future.wait([
+        _push.unregister(),
+        if (watchHadSession) _wear.signOutWatch(),
+      ]);
     };
     _watchRetry = Timer.periodic(const Duration(minutes: 1), (_) {
       if (isDesktop) return;
-      final token = _sessions.session?.accessToken;
+      final token = _tokenForWatch;
       if (token != null && !_wear.state.tokenSent) _wear.sendToken(token);
     });
     _push.onCallTapped = (_) => _feed.refresh();
+    // The alert posted while the app is open is silent; the feed is what
+    // rings, so it is told at once rather than at its next poll.
+    _push.onForegroundCall = _feed.refresh;
     _sessions.addListener(_onSession);
     _sessions.restore().then((_) {
       if (_sessions.isSignedIn && !_feed.isRunning) {
@@ -111,18 +146,34 @@ class _NurseCallAppState extends State<NurseCallApp> {
   /// slow network never delays the screen the nurse is waiting for.
   void _onSession() {
     final token = _sessions.session?.accessToken;
-    if (token != _watchToken) {
-      _watchToken = token;
-      if (token != null && !isDesktop) _wear.sendToken(token);
+    final isGuest = _sessions.session?.isGuest ?? false;
+    final forWatch = _tokenForWatch;
+    if (forWatch != _watchToken) {
+      _watchToken = forWatch;
+      if (forWatch != null && !isDesktop) _wear.sendToken(forWatch);
     }
     if (token != null && !_feed.isRunning) {
       _feed.start(token: token);
     }
-    // No push on Windows: the desk build hears calls over the live socket and
-    // rings itself, so there is no Firebase token to register.
+    // No push on a desk. Firebase Messaging exists on none of Windows, macOS
+    // or Linux, so the desk build hears calls over the live socket and rings
+    // itself; there is no Firebase token to register. None for the demo
+    // either: there is no account to register a phone under.
     _push.setWanted(
-      !isDesktop && token != null && _settings.loaded && _settings.pushEnabled,
+      !isDesktop &&
+          token != null &&
+          !isGuest &&
+          _settings.loaded &&
+          _settings.pushEnabled,
     );
+    // A session that ends -- signed out, or rejected by the server -- must
+    // not leave the history or the clinic settings sitting on top of the
+    // welcome screen, still showing the last nurse's data.
+    final signedIn = _sessions.isSignedIn;
+    if (_wasSignedIn && !signedIn) {
+      navigatorKey.currentState?.popUntil((route) => route.isFirst);
+    }
+    _wasSignedIn = signedIn;
     if (mounted) setState(() {});
   }
 

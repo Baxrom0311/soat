@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../api/models.dart';
 import '../core/age.dart';
+import '../core/room_label.dart';
 import '../theme/tokens.dart';
 
 /// One waiting patient, transcribed from the approved design.
@@ -104,31 +105,44 @@ class CallCard extends StatelessWidget {
                         // the floor as a footnote to it.
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
+                          // Shrink-to-fit rather than ellipsis. `room_number`
+                          // is free text on the server and real clinics use
+                          // more than three digits -- "VIP 1", "306- xona",
+                          // "Reanimatsiya-12A". At 56pt those ellipsed to
+                          // "VI...", "3..." and "R...", which tells a nurse
+                          // nothing about where to go; a smaller but complete
+                          // number does. Short numbers are unaffected:
+                          // scaleDown never enlarges, so "204" still renders
+                          // at the full 56.
                           Flexible(
-                            child: Text(
-                              call.roomNumber,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontFamily: T.mono,
-                                fontSize: 56,
-                                height: 1.0,
-                                letterSpacing: -1.4,
-                                fontWeight: FontWeight.w700,
-                                // White, not the accent colour. The step reads from the glow
-                                // behind the number and from everything around it; a white
-                                // numeral stays the highest-contrast thing on the card at
-                                // every step, which is what a nurse is actually reading.
-                                color: s.numberInk,
-                                shadows: [
-                                  Shadow(
-                                    color: s.glow.withValues(
-                                      alpha: s.glowOpacity,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                roomNumberText(call.roomNumber),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: T.mono,
+                                  fontSize: 56,
+                                  height: 1.0,
+                                  letterSpacing: -1.4,
+                                  fontWeight: FontWeight.w700,
+                                  // White, not the accent colour. The step reads from the glow
+                                  // behind the number and from everything around it; a white
+                                  // numeral stays the highest-contrast thing on the card at
+                                  // every step, which is what a nurse is actually reading.
+                                  color: s.numberInk,
+                                  shadows: [
+                                    Shadow(
+                                      color: s.glow.withValues(
+                                        alpha: s.glowOpacity,
+                                      ),
+                                      blurRadius: 14,
+                                      offset: const Offset(0, 2),
                                     ),
-                                    blurRadius: 14,
-                                    offset: const Offset(0, 2),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
                           ),

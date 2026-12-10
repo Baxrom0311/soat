@@ -319,12 +319,19 @@ input::placeholder { color: var(--text-3); }
 }
 .sidebar.collapsed .sidebar-footer { align-items: center; }
 .sidebar.collapsed .sidebar-footer .sidebar-user-text,
-.sidebar.collapsed .sidebar-footer .conn span:last-child { display: none; }
+.sidebar.collapsed .sidebar-footer .conn span:last-child,
+.sidebar.collapsed .sidebar-footer .conn-label,
+.sidebar.collapsed .sidebar-caption { display: none; }
 .sidebar.collapsed .sidebar-actions { flex-direction: column; }
 
 .conn { display: flex; align-items: center; gap: 7px; font-size: 0.78rem; color: var(--text-3); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); display: inline-block; flex: 0 0 auto; }
 .dot.live { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+/* The state modifiers Sidebar/CallsLive/DevicesTab/WallView ask for. --ok had no rule
+   at all, so a live connection and an online device both showed the base (warning)
+   colour; --hollow kept that fill under its ring. */
+.dot.dot--ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.dot.dot--hollow { background: transparent; }
 
 /* Sneat-style identity block: avatar initial + name/role stacked, with the
    secondary actions demoted to compact icon buttons so the footer reads as one
@@ -723,7 +730,8 @@ tbody tr:last-child td { border-bottom: none; }
 /* ================= ANALYTICS & CHARTS ================= */
 .charts-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+  /* min(…, 100%): a fixed 440px floor pushed both charts off a phone screen. */
+  grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr));
   gap: 16px;
   margin: 18px 0;
 }
@@ -732,6 +740,7 @@ tbody tr:last-child td { border-bottom: none; }
   padding: 20px;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 .chart-card-header {
   display: flex;
@@ -828,13 +837,19 @@ tbody tr:last-child td { border-bottom: none; }
 /* Vendor-side switch, not a clinic state: enforcement being off is a deliberate
    exemption, so it reads as a neutral note rather than an alarm. */
 .sub-pill.off { background: var(--surface-soft); color: var(--text-3); border: 1px solid var(--border); }
-.billing-cell { display: flex; flex-direction: column; gap: 2px; line-height: 1.3; }
+.billing-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; line-height: 1.3; }
+/* A free-text cell (clinic name, a lead's name or clinic) in an otherwise nowrap table:
+   left unwrapped, one long name pushed the action column off the screen. */
+td.cell-wrap { white-space: normal; overflow-wrap: anywhere; min-width: 160px; max-width: 260px; }
 .billing-cell .price { font-weight: 700; }
 /* --text-muted was never defined (leftover from the pre-Sneat tokens), so this
    silently inherited the row colour; --text-3 is the token for de-emphasised text. */
 .billing-cell .muted { font-size: 0.72rem; color: var(--text-3); }
 .billing-cell .price-override { color: var(--accent); }
 .pay-history-wrap { overflow-x: auto; margin-top: 12px; }
+/* Inside the 440px modal four nowrap columns do not fit: the reset password ended up
+   past the right edge, readable only after a sideways scroll nobody knew to make. */
+.pay-history--wrap td { white-space: normal; overflow-wrap: anywhere; }
 .pay-history { width: 100%; }
 .pay-history th, .pay-history td { padding: 6px 8px; font-size: 0.82rem; white-space: nowrap; }
 
@@ -889,6 +904,8 @@ tbody tr:last-child td { border-bottom: none; }
   padding: 28px;
   width: 100%;
   max-width: 440px;
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   background: var(--surface-strong);
 }
 .modal h3 {
@@ -973,6 +990,9 @@ tbody tr:last-child td { border-bottom: none; }
   white-space: normal;
 }
 .edit-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* The note under the grid sits in the same nowrap <td>; on one line it stretched the
+   whole table several screens wide. */
+.edit-grid + .hint { white-space: normal; margin: 10px 0 0; }
 .edit-field__label { font-size: 0.78rem; font-weight: 500; color: var(--text-2); }
 .edit-field__hint { display: block; font-size: 0.72rem; font-weight: 400; color: var(--text-3); }
 .edit-field .bind-select, .edit-field .table-input { width: 100%; margin-right: 0; }
@@ -1178,7 +1198,9 @@ tbody tr:last-child td { border-bottom: none; }
   .form-group input, .form-group select, .form-group button { width: 100% !important; box-sizing: border-box; }
 
   .inline-form { display: flex; flex-direction: column; gap: 8px; width: 100%; }
-  .inline-form input, .inline-form select, .inline-form button { width: 100% !important; min-width: 0 !important; box-sizing: border-box; }
+  /* flex: none -- the desktop rule's `flex: 1` has a zero basis, which in a COLUMN
+     collapses each field to a sliver a few pixels tall. */
+  .inline-form input, .inline-form select, .inline-form button { width: 100% !important; min-width: 0 !important; box-sizing: border-box; flex: none; }
 
   .table-toolbar { flex-direction: column; align-items: stretch; gap: 8px; padding: 8px 10px; }
   .table-search-input { min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box; }
@@ -1274,6 +1296,10 @@ tbody tr:last-child td { border-bottom: none; }
   .table-wrap td .edit-field__label,
   .table-wrap td .period-block__label { text-align: left; }
   .table-wrap td .hint { flex: 1 0 100%; text-align: left; }
+  /* The edit grid asks for a full row of its own; without wrap it sat beside the label
+     and ran off the right edge. */
+  .table-wrap td:has(> .edit-grid) { flex-wrap: wrap; }
+  td.cell-wrap { min-width: 0; max-width: none; }
 }
 
 @media (max-width: 480px) {
@@ -1463,7 +1489,7 @@ tbody tr:last-child td { border-bottom: none; }
   border-bottom: 1px solid var(--color-border);
 }
 .table-search-input {
-  min-width: 240px;
+  min-width: 320px;
   max-width: 360px;
   height: var(--control-32);
   padding: 0 var(--space-12);

@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -100,6 +101,7 @@ class CallAlarmService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                startPendingAt = 0L
                 val ids = intent.getLongArrayExtra(EXTRA_CALL_IDS)?.toSet() ?: emptySet()
                 // Forget mutes for calls that are no longer waiting.
                 muted.retainAll(ids)
@@ -162,8 +164,13 @@ class CallAlarmService : Service() {
             .addAction(muteAction(mute))
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        // FOREGROUND_SERVICE_TYPE_SPECIAL_USE only exists from API 34. Below that the
+        // two-argument call takes whatever the manifest declares, which is the same
+        // thing and cannot drift out of sync with it -- passing a type the manifest
+        // does not list throws, and it would throw here on the one path that has to
+        // work: a patient waiting for a nurse.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -205,6 +212,7 @@ class CallAlarmService : Service() {
             }
         }
         isRinging = true
+        onRingingChanged?.invoke()
     }
 
     /** A sound picked in settings can be deleted later; the chime always exists. */
@@ -235,6 +243,7 @@ class CallAlarmService : Service() {
         vibrating = false
         isRinging = false
         current = emptySet()
+        onRingingChanged?.invoke()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -257,6 +266,7 @@ class CallAlarmService : Service() {
         player = null
         if (vibrating) vibrator()?.cancel()
         isRinging = false
+        onRingingChanged?.invoke()
         super.onDestroy()
     }
 
@@ -268,7 +278,13 @@ class CallAlarmService : Service() {
         private const val EXTRA_CALL_IDS = "callIds"
         /** Must match alarmServiceChannelId in lib/push/push_service.dart. */
         private const val SERVICE_CHANNEL_ID = "nursecall_alarm_service"
-        private const val NOTIFICATION_ID = 7301
+        /**
+         * Negative on purpose. Call notifications are posted under the call's own
+         * id, which is a positive database key; this one used to be 7301, an id a
+         * real call would sooner or later have had, and the two would then have
+         * replaced each other.
+         */
+        private const val NOTIFICATION_ID = -7301
 
         /** Call ids the nurse muted from the notification. Survives the service. */
         private val muted = mutableSetOf<Long>()
@@ -277,6 +293,36 @@ class CallAlarmService : Service() {
         @Volatile
         var isRinging = false
             private set
+
+        /**
+         * A start has been handed to Android and has not reached onStartCommand
+         * yet. Without it, a stop arriving in that gap saw "not ringing" and was
+         * dropped -- and the service then started ringing with nothing left that
+         * believed it should be stopped.
+         */
+        @Volatile
+        private var startPendingAt = 0L
+
+        /**
+         * Bounded on purpose. If Android accepts a start and the service is then
+         * never delivered it, "pending" must not stay true for the life of the
+         * process: the activity shows over the lock screen for as long as this
+         * says a call is about to ring.
+         */
+        private const val START_PENDING_MS = 10_000L
+
+        val startPending: Boolean
+            get() {
+                val at = startPendingAt
+                return at != 0L && SystemClock.elapsedRealtime() - at < START_PENDING_MS
+            }
+
+        /**
+         * Told on the main thread whenever ringing starts or stops, including
+         * from the notification's own mute button. The activity uses it to stop
+         * showing over the lock screen the moment nothing is ringing.
+         */
+        var onRingingChanged: (() -> Unit)? = null
 
         /** Returns false when Android refuses (e.g. starting from the background). */
         fun start(context: Context, callIds: List<Long>): Boolean {
@@ -293,6 +339,7 @@ class CallAlarmService : Service() {
                 } else {
                     context.startService(intent)
                 }
+                startPendingAt = SystemClock.elapsedRealtime()
                 true
             } catch (e: Exception) {
                 // ForegroundServiceStartNotAllowedException on Android 12+ when the
@@ -303,7 +350,7 @@ class CallAlarmService : Service() {
         }
 
         fun stop(context: Context) {
-            if (!isRinging) return
+            if (!isRinging && !startPending) return
             try {
                 context.startService(Intent(context, CallAlarmService::class.java).setAction(ACTION_STOP))
             } catch (e: Exception) {

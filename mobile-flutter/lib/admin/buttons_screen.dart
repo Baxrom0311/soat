@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/client.dart';
 import '../api/models.dart';
+import '../core/room_label.dart';
 import '../theme/tokens.dart';
 
 /// Pairing a 433MHz button to a room, which is how a button starts working.
@@ -94,7 +95,7 @@ class _ButtonsScreenState extends State<ButtonsScreen> {
     try {
       await widget.api.pairButton(code: signal.code, roomId: room.id);
       await _load();
-      _say('${room.roomNumber}-xonaga biriktirildi');
+      _say('${roomLabel(room.roomNumber)}ga biriktirildi');
     } on ApiException catch (e) {
       _say(e.message);
     } catch (_) {
@@ -120,7 +121,7 @@ class _ButtonsScreenState extends State<ButtonsScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('${button.roomNumber}-xona tugmasi'),
+        title: Text('${roomLabel(button.roomNumber)} tugmasi'),
         content: const Text(
           'Biriktirish olib tashlansa, bu tugma bosilganda chaqiruv '
           'yaratilmaydi. Davom etasizmi?',
@@ -422,7 +423,7 @@ class _PairedRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '${button.roomNumber}-xona · ${button.floor}-qavat',
+                    '${roomLabel(button.roomNumber)} · ${button.floor}-qavat',
                     style: TextStyle(
                       color: p.text1,
                       fontSize: 14.5,
@@ -540,7 +541,7 @@ class _RoomPicker extends StatelessWidget {
                                 border: Border.all(color: p.border),
                               ),
                               child: Text(
-                                room.roomNumber,
+                                roomNumberText(room.roomNumber),
                                 style: TextStyle(
                                   color: p.text1,
                                   fontSize: 15,

@@ -1,13 +1,22 @@
-# Builds the Windows installer for the nurses' station PCs: NurseCall-Setup-<version>.exe.
+# Builds the nurses'-station client for every desk it can run on: Windows,
+# macOS and Linux, all three from mobile-flutter/, all three from the same Dart.
 #
-# Every run uploads the installer as a workflow artifact (Actions -> this run ->
-# Artifacts). Pushing a tag named desktop-v<version> also attaches it to a GitHub
-# release of that name, which is the link to hand a clinic.
+# It used to build Windows alone, because Windows was the only desk the clinics
+# had. The app itself was never Windows-specific -- see lib/desktop/desktop.dart
+# -- so the other two cost a runner each and nothing more, and a clinic with a
+# Linux reception machine or a Mac in the office is no longer told to buy a PC.
 #
-# The build needs Windows and Visual Studio, so it cannot run anywhere else; the
-# Dart side is already covered by the `mobile` job in ci.yml.
+# Every run uploads its artifact (Actions -> this run -> Artifacts):
+#   Windows  NurseCall-Setup-<version>.exe   Inno Setup installer
+#   macOS    NurseCall-<version>-macos.zip   the .app, ad-hoc signed
+#   Linux    nursecall-<version>-linux-x64.tar.gz  bundle + install.sh
+# Pushing a tag named desktop-v<version> attaches all three to a GitHub release
+# of that name, which is the link to hand a clinic.
+#
+# Each build needs its own OS, so this cannot be one job; the Dart side common
+# to all three is already covered by the `mobile` job in ci.yml.
 
-name: Windows desktop
+name: Desktop
 
 on:
   push:
@@ -15,22 +24,22 @@ on:
     tags: ["desktop-v*"]
     paths:
       - "mobile-flutter/**"
-      - ".github/workflows/windows-desktop.yml"
+      - ".github/workflows/desktop.yml"
   pull_request:
     paths:
       - "mobile-flutter/**"
-      - ".github/workflows/windows-desktop.yml"
+      - ".github/workflows/desktop.yml"
   workflow_dispatch:
 
 concurrency:
-  group: windows-desktop-${{ github.ref }}
+  group: desktop-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: write # only used to attach the installer to a desktop-v* release
 
 jobs:
-  build:
+  windows:
     name: Windows installer
     runs-on: windows-latest
     defaults:
@@ -113,4 +122,167 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: mobile-flutter/windows/installer/dist/*.exe
+          generate_release_notes: true
+
+  macos:
+    name: macOS app
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mobile-flutter
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version:[[:space:]]*\([0-9.]*\).*/\1/p' pubspec.yaml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "NurseCall $version"
+
+      - run: flutter pub get
+
+      - name: Build
+        # Not signed with a Developer ID here: that needs a certificate this
+        # repository does not hold. The .app is ad-hoc signed by Xcode, which
+        # runs fine once a Mac is told to trust it (right-click -> Open the
+        # first time). Signing and notarising is the step to add when a clinic
+        # needs an install that does not ask.
+        run: flutter build macos --release
+
+      - name: Starts and stays up
+        # The same check the Windows job makes, and worth more here: the App
+        # Sandbox is on, so a missing entitlement shows up as an app that runs
+        # but can reach nothing. macos/Runner/*.entitlements carries
+        # network.client for exactly that reason.
+        run: |
+          app="build/macos/Build/Products/Release/NurseCall.app"
+          open "$app"
+          sleep 10
+          if ! pgrep -f "NurseCall.app/Contents/MacOS/NurseCall" > /dev/null; then
+            echo "NurseCall quit during startup" >&2
+            exit 1
+          fi
+          pkill -f "NurseCall.app/Contents/MacOS/NurseCall"
+          echo "NurseCall started and stayed up"
+
+      - name: Package
+        run: |
+          cd build/macos/Build/Products/Release
+          ditto -c -k --keepParent NurseCall.app \
+            "$GITHUB_WORKSPACE/NurseCall-${{ steps.version.outputs.version }}-macos.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NurseCall-${{ steps.version.outputs.version }}-macos
+          path: NurseCall-*-macos.zip
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: NurseCall-*-macos.zip
+          generate_release_notes: true
+
+  linux:
+    name: Linux bundle
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile-flutter
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build dependencies
+        # GTK is Flutter's own requirement on Linux. The other two are this
+        # app's: libsecret backs flutter_secure_storage (the saved session),
+        # and GStreamer backs audioplayers (the chime). Without them the build
+        # fails at link time rather than at runtime, which is the good order.
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libsecret-1-dev libjsoncpp-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-good xvfb xdotool
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version:[[:space:]]*\([0-9.]*\).*/\1/p' pubspec.yaml | head -1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "NurseCall $version"
+
+      - run: flutter pub get
+
+      - name: Build
+        run: flutter build linux --release
+
+      - name: Opens a window
+        # Not "does the process stay alive": it did that for minutes while
+        # showing nothing at all. The Linux runner maps its window only when
+        # Flutter paints its first frame, so a startup that blocks -- GStreamer
+        # waiting on a sound card that is not there, say -- leaves a live
+        # process and no window, and a check on the pid alone calls that a
+        # pass. So this waits for the window to actually exist.
+        #
+        # GDK_BACKEND is pinned to x11 on purpose. Left to itself GDK will take
+        # a Wayland session if it finds one and then nothing on the X display
+        # can see the app, which looks exactly like a failure and is not one.
+        run: |
+          export DISPLAY=:99
+          export GDK_BACKEND=x11
+          Xvfb :99 -screen 0 1024x768x24 &
+          sleep 3
+          build/linux/x64/release/bundle/nursecall &
+          pid=$!
+          for i in $(seq 1 30); do
+            if xdotool search --name '^NurseCall$' > /dev/null 2>&1; then
+              echo "window appeared after ${i}s"
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "nursecall quit during startup" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          xdotool search --name '^NurseCall$' > /dev/null 2>&1 || {
+            echo "nursecall is running but never opened a window" >&2
+            exit 1
+          }
+          kill "$pid"
+
+      - name: Package
+        run: |
+          cd build/linux/x64/release
+          cp "$GITHUB_WORKSPACE/mobile-flutter/linux/packaging/install.sh" bundle/
+          tar czf \
+            "$GITHUB_WORKSPACE/nursecall-${{ steps.version.outputs.version }}-linux-x64.tar.gz" \
+            --transform "s,^bundle,nursecall-${{ steps.version.outputs.version }}," \
+            bundle
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nursecall-${{ steps.version.outputs.version }}-linux-x64
+          path: nursecall-*-linux-x64.tar.gz
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: nursecall-*-linux-x64.tar.gz
           generate_release_notes: true

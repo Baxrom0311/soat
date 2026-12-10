@@ -316,7 +316,15 @@ class Call(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     clinic_id: Mapped[int] = mapped_column(ForeignKey("clinics.id"), nullable=False, index=True)
-    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id"), nullable=False, index=True)
+    # Nullable for the same reason device_id below is: deleting a room must not delete
+    # the ward's record of the calls made from it (migration 0014). The FK is ON DELETE
+    # SET NULL, and room_number/floor keep what the room was called at the time, so a
+    # history row can still say "room 304, floor 3" after the room itself is gone.
+    room_id: Mapped[int | None] = mapped_column(
+        ForeignKey("rooms.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    room_number: Mapped[str | None] = mapped_column(String, nullable=True)
+    floor: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Nullable because deleting a receiver must not delete the ward's call history:
     # the FK is ON DELETE SET NULL, so the call record survives its device. Always set
     # at creation -- a NULL here means "the receiver that relayed this has since been
@@ -341,6 +349,11 @@ class Call(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+    # When phones were last told about this call: a repeat press on a still-open call
+    # or a re-notify run. NULL means only the first alert, at created_at, has gone out.
+    # It is what lets a repeat press re-alert once per window instead of never or on
+    # every RF frame, and what paces the re-notify job without counting minutes.
+    last_alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     acknowledged_by: Mapped[str | None] = mapped_column(String, nullable=True)
     # Who, as a row rather than a display name: names change and repeat, and per-nurse
@@ -351,7 +364,7 @@ class Call(Base):
         ForeignKey("staff.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
-    room: Mapped["Room"] = relationship()
+    room: Mapped["Room | None"] = relationship()
 
 
 class ContactRequest(Base):

@@ -98,16 +98,24 @@ def _send_telegram_notification(
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
 
+    import html
     import json
     import urllib.request
 
+    # Escaped because the message is sent as HTML and every field is typed by an
+    # anonymous visitor. Unescaped, a name like "A<B" made Telegram reject the whole
+    # message (400, swallowed below) so the lead never reached the vendor's chat, and
+    # an <a href> in the text arrived there as a clickable link.
+    def esc(value: str | None) -> str:
+        return html.escape(value, quote=False) if value else "-"
+
     text = (
         f"📩 <b>Yangi Konsultatsiya So'rovi!</b>\n\n"
-        f"👤 <b>Ism/Klinika:</b> {name}\n"
-        f"📞 <b>Tel:</b> {phone}\n"
-        f"🏥 <b>Klinika:</b> {clinic_name or '-'}\n"
-        f"💬 <b>Izoh:</b> {message or '-'}\n"
-        f"🌐 <b>IP:</b> {client_ip}"
+        f"👤 <b>Ism/Klinika:</b> {esc(name)}\n"
+        f"📞 <b>Tel:</b> {esc(phone)}\n"
+        f"🏥 <b>Klinika:</b> {esc(clinic_name)}\n"
+        f"💬 <b>Izoh:</b> {esc(message)}\n"
+        f"🌐 <b>IP:</b> {esc(client_ip)}"
     )
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"

@@ -27,7 +27,21 @@
 }
 .call-card__rail > [data-rail-slot='on'] { background: var(--call-ink); }
 
+/* The body sits in a `1fr` track, whose automatic minimum is the widest unbreakable
+   word. Real room_number values are not all short numerics ("Reanimatsiya bloki 2",
+   "306- xona"), and without this the long word pushed the body past the card edge,
+   where it was clipped mid-word and took the timer with it. */
+.call-card__body { min-width: 0; }
+
 .call-card__room {
+  /* Two lines, then an ellipsis: a named room ("Reanimatsiya-1") has to wrap at these
+     type sizes, but a card that keeps growing pushes the floor, the timer and the
+     acknowledge button off the board. The first two lines identify the room. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
   font-size: var(--type-alert-room-desk-size-1);
   line-height: var(--type-alert-room-desk-lh);
   font-weight: var(--type-alert-room-desk-weight);
@@ -45,6 +59,7 @@
   margin-top: var(--space-12);
 }
 .call-card__floor {
+  white-space: nowrap;
   font-size: var(--type-alert-floor-desk-size);
   line-height: var(--type-alert-floor-desk-lh);
   font-weight: var(--type-alert-floor-desk-weight);
@@ -74,6 +89,12 @@
 .call-card[data-step='2'] .call-card__slab { color: var(--call-fill-2); }
 .call-card[data-step='3'] .call-card__slab { color: var(--call-fill-3); }
 .call-card__slab:disabled { cursor: default; }
+.call-card__error {
+  margin: var(--space-8) 0 0;
+  font-size: var(--type-alert-floor-desk-size);
+  font-weight: var(--type-alert-ack-desk-weight);
+  color: var(--call-ink);
+}
 .call-card__slab:focus-visible { outline: var(--border-focus) solid var(--call-ink); outline-offset: var(--border-focus-offset); }
 
 /* --- wall sizes: same component, different token arrays --- */

@@ -3,22 +3,15 @@ import type { FormEvent } from 'react';
 import { api, ApiError } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import type { Staff, StaffRole } from '../../api/types';
+import { parseFloors } from '../../lib/floors';
 import { PlusIcon } from '../Icons';
-
-function parseFloors(text: string): number[] {
-  const seen = new Set<number>();
-  for (const part of text.split(/[,\s]+/)) {
-    const n = Number.parseInt(part, 10);
-    if (!Number.isNaN(n)) seen.add(n);
-  }
-  return Array.from(seen).sort((a, b) => a - b);
-}
 
 function formatFloors(floors: number[]): string {
   return floors.length ? floors.join(', ') : 'Barchasi';
 }
 
 import { ColumnPicker, useColumnVisibility, type ColumnDef } from '../common/ColumnPicker';
+import { roleLabel } from '../../lib/format';
 
 type StaffColKey = 'name' | 'email' | 'role' | 'floors' | 'actions';
 
@@ -78,9 +71,14 @@ export function StaffTab() {
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    const parsedFloors = parseFloors(floorsInput);
+    if (!parsedFloors.ok) {
+      setError(parsedFloors.error);
+      return;
+    }
     setSubmitting(true);
     try {
-      await api.createStaff({ name, email, password, role, floors: parseFloors(floorsInput) });
+      await api.createStaff({ name, email, password, role, floors: parsedFloors.floors });
       setName('');
       setEmail('');
       setPassword('');
@@ -106,13 +104,18 @@ export function StaffTab() {
 
   async function saveEdit(staffId: number) {
     setEditError('');
+    const parsedFloors = parseFloors(editFloorsInput);
+    if (!parsedFloors.ok) {
+      setEditError(parsedFloors.error);
+      return;
+    }
     setEditBusy(true);
     try {
       await api.updateStaff(staffId, {
         name: editName,
         email: editEmail,
         role: editRole,
-        floors: parseFloors(editFloorsInput),
+        floors: parsedFloors.floors,
         ...(editPassword ? { password: editPassword } : {}),
       });
       setEditingId(null);
@@ -139,7 +142,8 @@ export function StaffTab() {
     (s) =>
       s.name.toLowerCase().includes(search.toLowerCase()) ||
       s.email.toLowerCase().includes(search.toLowerCase()) ||
-      s.role.toLowerCase().includes(search.toLowerCase())
+      s.role.toLowerCase().includes(search.toLowerCase()) ||
+      roleLabel(s.role).toLowerCase().includes(search.toLowerCase())
   );
 
   return (
@@ -178,7 +182,7 @@ export function StaffTab() {
             </select>
             <input
               type="text"
-              placeholder="Qavat (masalan: 1, 2 — bo'sh = barchasi)"
+              placeholder="Qavat (masalan: 1, 2 yoki 1-3 — bo'sh = barchasi)"
               value={floorsInput}
               onChange={(e) => setFloorsInput(e.target.value)}
             />
@@ -312,7 +316,7 @@ export function StaffTab() {
                     {visibleCols.email && <td data-label="Email">{s.email}</td>}
                     {visibleCols.role && (
                       <td data-label="Rol">
-                        <span className="role-pill">{s.role}</span>
+                        <span className="role-pill">{roleLabel(s.role)}</span>
                       </td>
                     )}
                     {visibleCols.floors && <td data-label="Qavat">{formatFloors(s.floors)}</td>}

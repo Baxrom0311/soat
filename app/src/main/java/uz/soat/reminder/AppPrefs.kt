@@ -30,6 +30,9 @@ object AppPrefs {
             .putString(KEY_TOKEN, token)
             .putString(KEY_NURSE_NAME, WatchToken.nameOf(token))
             .apply()
+        // Token qaysi yo'l bilan kelgan bo'lmasin (soatda kirish, telefon, adb),
+        // poll sikli 60 soniyalik UNAUTHORIZED kutishidan darhol uyg'onadi.
+        CallState.wakePoll()
     }
 
     fun getServerHost(context: Context, default: String): String =

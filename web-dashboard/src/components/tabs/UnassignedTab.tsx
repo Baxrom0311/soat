@@ -2,15 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, ApiError } from '../../api/client';
 import type { ButtonBinding, Room, UnassignedSignal } from '../../api/types';
 
-function fmtTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
+const fmtTime = fmtDateTime;
 
 interface UnassignedTabProps {
   signals: UnassignedSignal[];
@@ -19,6 +11,7 @@ interface UnassignedTabProps {
 }
 
 import { ColumnPicker, useColumnVisibility, type ColumnDef } from '../common/ColumnPicker';
+import { fmtDateTime } from '../../lib/format';
 
 type SignalColKey = 'code' | 'device' | 'first_seen' | 'last_seen' | 'count' | 'actions';
 
@@ -227,9 +220,29 @@ export function UnassignedTab({ signals, refreshSignals, markLocalMutation }: Un
   }
 
   async function clearAll() {
-    if (!window.confirm(`Barcha ${filteredSignals.length} ta biriktirilmagan signal ro'yxatdan tozalansinmi?`)) return;
+    // Deletes exactly the rows on screen, and the confirm states exactly that number.
+    // It used to count the FILTERED rows in the question and then call the endpoint
+    // that wipes every pending signal of the clinic: search for one code, confirm
+    // "1 ta", lose all of them.
+    const targets = filteredSignals;
+    const total = (signals || []).length;
+    const everything = targets.length === total;
+    const question = everything
+      ? `Barcha ${targets.length} ta biriktirilmagan signal ro'yxatdan tozalansinmi?`
+      : `Ro'yxatda ko'rinib turgan ${targets.length} ta signal (jami ${total} tadan) tozalansinmi?`;
+    if (!window.confirm(question)) return;
+    setUnbindError('');
     try {
-      await api.clearAllUnassignedSignals();
+      if (everything) {
+        await api.clearAllUnassignedSignals();
+      } else {
+        const results = await Promise.allSettled(targets.map((s) => api.deleteUnassignedSignal(s.id)));
+        // 404 == already gone (bound or removed meanwhile), which is what was asked for.
+        const failed = results.filter(
+          (r) => r.status === 'rejected' && !(r.reason instanceof ApiError && r.reason.status === 404)
+        ).length;
+        if (failed > 0) setUnbindError(`${failed} ta signalni o'chirib bo'lmadi`);
+      }
       markLocalMutation();
       await refreshSignals();
     } catch (err) {
@@ -310,7 +323,9 @@ export function UnassignedTab({ signals, refreshSignals, markLocalMutation }: Un
             <span className="table-count-meta">{filteredSignals.length} ta yangi signal</span>
             {filteredSignals.length > 0 && (
               <button type="button" className="btn btn-ghost btn-sm" onClick={clearAll}>
-                Barchasini tozalash
+                {filteredSignals.length === (signals || []).length
+                  ? 'Barchasini tozalash'
+                  : "Ko'rinayotganlarni tozalash"}
               </button>
             )}
             <ColumnPicker

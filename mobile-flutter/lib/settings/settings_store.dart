@@ -88,6 +88,9 @@ class NotificationState {
     required this.channelImportance,
     required this.dndActive,
     required this.canBypassDnd,
+    this.alarmVolume = -1,
+    this.backgroundRestricted = false,
+    this.fullScreenAllowed = true,
   });
 
   final bool appEnabled;
@@ -100,6 +103,24 @@ class NotificationState {
   final bool dndActive;
   final bool canBypassDnd;
 
+  /// The alarm stream's volume, which is the stream a call plays on. -1 when
+  /// the system was not asked. Zero is the quietest way to miss a call: every
+  /// other setting reads as fine and nothing can be heard.
+  final int alarmVolume;
+
+  /// The user (or the handset maker's battery manager, where it reports it)
+  /// has restricted this app in the background. Android then holds back the
+  /// push that is supposed to wake it.
+  final bool backgroundRestricted;
+
+  /// Android 14+ may show a call over the lock screen only while this is true.
+  /// Play grants it at install to apps it has accepted as alarm or call apps,
+  /// and the nurse can revoke it afterwards in system settings. Losing it is
+  /// silent: the call still sounds, but a locked phone no longer lights up with
+  /// the room number, so a phone in a pocket tells her nothing until she picks
+  /// it up. Always true below Android 14, where it cannot be withheld.
+  final bool fullScreenAllowed;
+
   static const unknown = NotificationState(
     appEnabled: true,
     channelExists: false,
@@ -109,10 +130,18 @@ class NotificationState {
   );
 
   /// True only when nothing is standing between a call and the nurse hearing it.
+  ///
+  /// Deliberately not affected by [fullScreenAllowed]: without it the call is
+  /// still audible, it just stops taking over the lock screen. That is a real
+  /// loss and [lockScreenProblem] reports it, but it is not the same failure as
+  /// a call nobody can hear, and folding the two together would make this getter
+  /// mean two things at once.
   bool get willAlert =>
       appEnabled &&
       (!channelExists || channelImportance >= 4) &&
-      (!dndActive || canBypassDnd);
+      (!dndActive || canBypassDnd) &&
+      alarmVolume != 0 &&
+      !backgroundRestricted;
 
   /// The single most important thing wrong, in the order it silences a call.
   String? get problem {
@@ -126,8 +155,26 @@ class NotificationState {
     if (dndActive && !canBypassDnd) {
       return '“Bezovta qilmang” yoqilgan — chaqiruv ovozi eshitilmaydi';
     }
+    if (alarmVolume == 0) {
+      return 'Signal (budilnik) ovozi nolga tushirilgan — chaqiruv eshitilmaydi';
+    }
+    if (backgroundRestricted) {
+      return 'Batareya cheklovi yoqilgan — ilova yopiq bo‘lsa chaqiruv kelmaydi';
+    }
     return null;
   }
+
+  /// The lock screen no longer lights up, reported apart from [problem].
+  ///
+  /// Kept separate because it is a lesser failure than anything in [problem]:
+  /// the call still arrives and is still heard. Folding it in would let it
+  /// outrank a phone that never registered with the server -- the nurse would
+  /// read about her lock screen while the real news was that no call is coming
+  /// at all.
+  String? get lockScreenProblem => fullScreenAllowed
+      ? null
+      : 'Qulflangan ekranda chaqiruv chiqmaydi — ovoz keladi, lekin xona '
+            'raqamini ko‘rish uchun telefonni ochish kerak';
 
   factory NotificationState.fromMap(Map<dynamic, dynamic> m) =>
       NotificationState(
@@ -136,5 +183,34 @@ class NotificationState {
         channelImportance: m['channelImportance'] as int? ?? -1,
         dndActive: m['dndActive'] as bool? ?? false,
         canBypassDnd: m['canBypassDnd'] as bool? ?? true,
+        alarmVolume: m['alarmVolume'] as int? ?? -1,
+        backgroundRestricted: m['backgroundRestricted'] as bool? ?? false,
+        // Defaults true: an older native side does not send the key at all, and
+        // a missing answer must not be read as "the lock screen is broken".
+        fullScreenAllowed: m['fullScreenAllowed'] as bool? ?? true,
       );
+}
+
+/// Why this phone will not ring for a call while the app is closed, or null
+/// when nothing known stands in the way.
+///
+/// One answer for the calls screen and the profile, so the two cannot
+/// disagree -- the profile used to say "all is well" from the system settings
+/// alone, on a phone the server had never been able to register.
+String? ringProblem({
+  required bool pushEnabled,
+  required bool registrationFailed,
+  required NotificationState notif,
+}) {
+  // Switched off by the nurse herself. That is a choice, said plainly next to
+  // the switch; a red warning is for a phone that is meant to ring and will
+  // not.
+  if (!pushEnabled) return null;
+  if (notif.problem case final problem?) return problem;
+  if (registrationFailed) {
+    return 'Bu telefon serverda ro‘yxatdan o‘tmadi — ilova yopiq bo‘lsa chaqiruv kelmaydi';
+  }
+  // Last of all: everything above means a call that is never heard, this one
+  // means a call that is heard but not shown on a locked screen.
+  return notif.lockScreenProblem;
 }

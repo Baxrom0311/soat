@@ -25,6 +25,16 @@ class WatchState {
   );
 }
 
+/// The token the ward watch should be given for [accessToken], or null when
+/// the watch must be left exactly as it is.
+///
+/// The demo session is the case that matters. Its token is a placeholder, and
+/// the watch stores whatever it is sent: trying the demo on a phone paired to
+/// a ward watch used to replace the watch's real session with one the server
+/// rejects, and leaving the demo then signed the watch out altogether.
+String? watchTokenFor({required String? accessToken, required bool isGuest}) =>
+    isGuest || accessToken == null || accessToken.isEmpty ? null : accessToken;
+
 /// Hands the nurse's session to the ward watch over Bluetooth.
 ///
 /// The watch can sign in by itself, and does when there is no phone to hand it

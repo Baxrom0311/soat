@@ -9,7 +9,7 @@ import android.content.Intent
  *
  * Production (https, 443):
  *   adb shell am broadcast -a uz.soat.reminder.CONFIGURE --es token "<clinic JWT>"
- * Lokal sinov (http, LAN):
+ * Lokal sinov (http, LAN) — `--es scheme http` SHART, ko'rsatilmasa https ishlatiladi:
  *   adb shell am broadcast -a uz.soat.reminder.CONFIGURE \
  *     --es token "<JWT>" --es server_host "192.168.1.5" --ei server_port 8000 --es scheme http
  *
@@ -19,8 +19,6 @@ import android.content.Intent
 class ConfigReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != "uz.soat.reminder.CONFIGURE") return
-
-        intent.getStringExtra("token")?.let { AppPrefs.setToken(context, it) }
 
         val host = intent.getStringExtra("server_host")
         val port = intent.getIntExtra("server_port", -1)
@@ -32,9 +30,14 @@ class ConfigReceiver : BroadcastReceiver() {
             )
         }
 
-        // http faqat lokal sinov uchun; ko'rsatilmasa portga qarab tanlanadi.
+        // http faqat lokal sinov uchun; ko'rsatilmasa https (ApiClient.baseUrl).
         intent.getStringExtra("scheme")?.let { scheme ->
             if (scheme == "http" || scheme == "https") AppPrefs.setScheme(context, scheme)
         }
+
+        // Token ENG OXIRIDA: setToken poll siklini darhol uyg'otadi. Avval token
+        // birinchi saqlanardi — uyg'ongan sikl yangi tokenni hali ESKI server
+        // manziliga yuborishi mumkin edi (va 401 olib, bir daqiqa kutardi).
+        intent.getStringExtra("token")?.let { AppPrefs.setToken(context, it) }
     }
 }

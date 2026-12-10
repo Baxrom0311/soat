@@ -31,6 +31,11 @@ class LiveSocket {
   bool _connected = false;
   bool get connected => _connected;
 
+  /// Asked on every (re)connect, so a socket that has been up for months does
+  /// not keep retrying with a token that has since been renewed or expired.
+  /// Falls back to the token [connect] was given.
+  String? Function()? tokenProvider;
+
   static Duration backoff(int attempt) {
     const steps = [1, 2, 5, 10, 20, 30];
     return Duration(seconds: steps[attempt.clamp(0, steps.length - 1)]);
@@ -51,7 +56,10 @@ class LiveSocket {
     );
     final uri = url.replace(scheme: url.scheme == 'http' ? 'ws' : 'wss');
     try {
-      final channel = _connector(uri, ['bearer', token]);
+      final channel = _connector(uri, [
+        'bearer',
+        tokenProvider?.call() ?? token,
+      ]);
       _channel = channel;
       _sub = channel.stream.listen(
         (raw) {
@@ -92,6 +100,11 @@ class LiveSocket {
     onEvent(event);
   }
 
+  /// Every close is treated the same way: reconnect, with backoff. That
+  /// includes 4401 and 4503. The socket never decides that a session is over
+  /// -- only an HTTP 401 on the call list does (see CallsFeed.refresh) -- so a
+  /// server that closes with 4503 because it could not check the session can
+  /// never sign a nurse out.
   void _dropped(String token, int generation) {
     if (!_wanted || generation != _generation) return;
     ++_generation; // onError, onDone, and ready may all report the same failure.

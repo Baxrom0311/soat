@@ -12,8 +12,7 @@
 <meta property="og:url" content="https://nurcecall.boos.uz/" />
 <meta property="og:site_name" content="NurseCall O'zbekiston" />
 <meta property="og:locale" content="uz_UZ" />
-<link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
-<link rel="alternate icon" type="image/png" sizes="32x32" href="/static/favicon-32.png" />
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
 <meta name="theme-color" content="#0284C7" id="meta-theme-color" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -870,6 +869,12 @@ h1, h2, h3, h4, h5 { font-family: var(--font-display); font-weight: 800; line-he
   background: var(--bg-subtle);
   padding: 2px 10px;
   border-radius: var(--radius-sm);
+  /* Telefonda birinchi qatorning uzun nomi ("Palatalar / Koykalar soni (SOS
+     Tugmalar)") qiymatni siqib qo'yardi va "30 ta" ikki qatorga bo'linib,
+     yonidagi "6 ta", "3 qavat" dan boshqacha ko'rinardi. Qiymat bo'linmaydi;
+     joy kerak bo'lsa nomdan olinadi. */
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .calc-range-bar {
   width: 100%;
@@ -940,6 +945,12 @@ h1, h2, h3, h4, h5 { font-family: var(--font-display); font-weight: 800; line-he
   border-color: var(--primary);
   box-shadow: var(--shadow-hover);
   transform: scale(1.02);
+  /* .bento-card qirqib tashlaydi (overflow: hidden), shuning uchun kartadan
+     12px yuqoriga chiqib turgan "ENG KO'P TANLANADIGAN" yorlig'ining yuqori
+     yarmi hech qachon ko'rinmagan -- matni gorizontal qirqilgan holda
+     chiqardi. Bu kartada qirqish kerak emas: ichida chetga chiqadigan
+     bezak yo'q, faqat shu yorliq bor. */
+  overflow: visible;
 }
 .tier-badge {
   position: absolute;
@@ -1213,6 +1224,12 @@ h1, h2, h3, h4, h5 { font-family: var(--font-display); font-weight: 800; line-he
   
   .pricing-bento { gap: 18px; }
   .price-bento-card { padding: 22px 18px; }
+  /* Telefon kengligida karta torayadi va "ENG KO'P TANLANADIGAN" ikki qatorga
+     bo'linib ketardi: yorliq (top: -12px) tarif nomining ustiga tushib, uni
+     yopib qo'yardi. Bir qatorda qolishi uchun harflar zichroq, karta esa
+     yorliqqa joy qoldirib pastroqdan boshlanadi. */
+  .tier-badge { white-space: nowrap; font-size: 9px; letter-spacing: 0.06em; padding: 3px 10px; }
+  .price-bento-card.featured { margin-top: 8px; }
 }
 
 /* Mobile Drawer */
@@ -1911,6 +1928,13 @@ h1, h2, h3, h4, h5 { font-family: var(--font-display); font-weight: 800; line-he
 
   <div class="wrap footer-bottom">
     <div>© 2026 NurseCall O‘zbekiston. Barcha huquqlar himoyalangan.</div>
+    <!-- Google Play requires the privacy policy to be reachable from the app's own
+         website, not only from the store listing. A reviewer looks for it here. -->
+    <div>
+      <a href="/maxfiylik">Maxfiylik siyosati</a>
+      &nbsp;·&nbsp;
+      <a href="/malumotlarni-ochirish">Ma‘lumotlarni o‘chirish</a>
+    </div>
     <div>Sertifikatlangan va kafolatlangan tibbiy uskunalar tizimi</div>
   </div>
 </footer>
@@ -2081,6 +2105,38 @@ h1, h2, h3, h4, h5 { font-family: var(--font-display); font-weight: 800; line-he
     document.getElementById('calcTotal').textContent = monthly.toLocaleString('ru-RU') + " so'm / oy";
   }
 
+  function describeError(detail, status) {
+    if (typeof detail === 'string' && detail) return detail;
+    if (Array.isArray(detail)) {
+      var parts = [];
+      for (var i = 0; i < detail.length; i++) {
+        var item = detail[i];
+        if (typeof item === 'string') parts.push(item);
+        else if (item && typeof item.msg === 'string') parts.push(item.msg);
+      }
+      if (parts.length) return "Ma'lumot noto'g'ri kiritilgan: " + parts.join('; ');
+    }
+    if (status === 429) return "So'rovlar juda ko'p yuborildi. Iltimos, keyinroq qayta urinib ko'ring.";
+    if (status >= 500) return "Serverda xatolik yuz berdi. Iltimos, birozdan so'ng qayta urinib ko'ring.";
+    return "Xatolik yuz berdi. Iltimos, ma'lumotlarni tekshirib qayta yuboring.";
+  }
+
+  // Bo'sh maydon haqidagi ogohlantirishni brauzer O'Z tilida chiqaradi: butunlay
+  // o'zbekcha sahifada, "14 Kunlik Bepul Sinovni Olish" tugmasining ostida
+  // "Please fill out this field." deb turardi. Matnni o'zimiz beramiz.
+  (function () {
+    var form = document.getElementById('contactForm');
+    if (!form) return;
+    var byField = { name: "Ismingizni kiriting", phone: "Telefon raqamingizni kiriting" };
+    Array.prototype.forEach.call(form.querySelectorAll('input, textarea'), function (field) {
+      field.addEventListener('invalid', function () {
+        field.setCustomValidity(byField[field.id] || "Bu maydonni to'ldiring");
+      });
+      // Aks holda birinchi xatodan keyin maydon to'ldirilsa ham "noto'g'ri" bo'lib qoladi.
+      field.addEventListener('input', function () { field.setCustomValidity(''); });
+    });
+  })();
+
   // Contact Form AJAX Submission
   document.getElementById('contactForm')?.addEventListener('submit', async function(e) {
     e.preventDefault();
@@ -2112,8 +2168,12 @@ h1, h2, h3, h4, h5 { font-family: var(--font-display); font-weight: 800; line-he
         }
         e.target.reset();
       } else {
-        var data = await res.json();
-        alert(data.detail || "Xatolik yuz berdi");
+        // The body is not always ours: a proxy's 502 page is HTML, and FastAPI's own
+        // validation error carries `detail` as an ARRAY of objects, which alert()
+        // printed as "[object Object]". Reduce whatever came back to one sentence.
+        var data = null;
+        try { data = await res.json(); } catch (parseErr) { data = null; }
+        alert(describeError(data && data.detail, res.status));
       }
     } catch (err) {
       alert("Tarmoqda xatolik yuz berdi. Iltimos qayta urinib ko'ring.");

@@ -171,8 +171,10 @@ def _send_ntfy(message: str, *, urgent: bool) -> bool:
             return False
         logger.info("ntfy yuborildi (status=%s)", resp.status_code)
         return True
-    except requests.RequestException:
-        logger.exception("ntfy yuborilmadi")
+    except requests.RequestException as exc:
+        # The class name only, never the exception text or a traceback: requests puts
+        # the full URL in both, and the ntfy topic is effectively a password.
+        logger.error("ntfy yuborilmadi: %s", type(exc).__name__)
         return False
 
 
@@ -193,8 +195,11 @@ def _send_telegram(message: str) -> bool:
             return False
         logger.info("Telegram yuborildi (status=%s)", resp.status_code)
         return True
-    except requests.RequestException:
-        logger.exception("Telegram yuborilmadi")
+    except requests.RequestException as exc:
+        # The class name only. A connection error's text reads "...Max retries exceeded
+        # with url: /bot<TOKEN>/sendMessage", so logging it (or its traceback) wrote the
+        # bot token into the journal on every network blip.
+        logger.error("Telegram yuborilmadi: %s", type(exc).__name__)
         return False
 
 

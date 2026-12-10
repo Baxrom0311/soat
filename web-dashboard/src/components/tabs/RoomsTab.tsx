@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 import type { Room } from '../../api/types';
 import { PlusIcon } from '../Icons';
+
+/** Mirrors MAX_ROOM_NUMBER_LENGTH in server/app/schemas/room.py: the server answers 422
+ *  past this, so the field stops accepting characters rather than letting an admin type
+ *  a name that will only be refused on save. */
+const MAX_ROOM_NUMBER_LENGTH = 16;
 
 function EditRoomModal({
   room,
@@ -40,7 +46,10 @@ function EditRoomModal({
   async function handleDelete() {
     if (
       !window.confirm(
-        `"${room.room_number}-xona" tizimdan to'liq o'chirilsinmi?`
+        // Xona raqamining o'zida "xona" so'zi bo'lishi mumkin -- ishlab turgan
+        // klinikalarda xonalar "306- xona", "314-xona" deb nomlangan, ya'ni
+        // qo'shimcha "-xona" bilan bu matn "306- xona-xona" bo'lib chiqardi.
+        `"${room.room_number}" xonasi tizimdan to'liq o'chirilsinmi?`
       )
     ) {
       return;
@@ -61,7 +70,7 @@ function EditRoomModal({
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal glass" onClick={(e) => e.stopPropagation()}>
-        <h3>Xonani tahrirlash — {room.room_number}-xona</h3>
+        <h3>Xonani tahrirlash — {room.room_number}</h3>
         <p className="modal-sub">
           Xona raqami yoki qavatini o'zgartirishingiz yoxud xonani o'chirishingiz mumkin.
         </p>
@@ -73,6 +82,7 @@ function EditRoomModal({
               type="text"
               className="table-input"
               style={{ width: '100%', padding: '10px 14px' }}
+              maxLength={MAX_ROOM_NUMBER_LENGTH}
               value={roomNumber}
               onChange={(e) => setRoomNumber(e.target.value)}
               required
@@ -131,6 +141,10 @@ const ROOM_COLUMNS: ColumnDef<RoomColKey>[] = [
 ];
 
 export function RoomsTab() {
+  // Creating, editing and deleting rooms is admin-only on the server; a nurse gets the
+  // list without controls that could only answer 403.
+  const { session } = useAuth();
+  const isAdmin = session?.role === 'admin';
   const [rooms, setRooms] = useState<Room[]>([]);
   const [search, setSearch] = useState('');
   const [roomNumber, setRoomNumber] = useState('');
@@ -198,6 +212,7 @@ export function RoomsTab() {
         </div>
       </header>
 
+      {isAdmin && (
       <div className="panel-card glass">
         <h3>
           <PlusIcon /> Yangi xona qo'shish
@@ -207,6 +222,7 @@ export function RoomsTab() {
             type="text"
             placeholder="Xona raqami (masalan 214)"
             required
+            maxLength={MAX_ROOM_NUMBER_LENGTH}
             value={roomNumber}
             onChange={(e) => setRoomNumber(e.target.value)}
           />
@@ -225,6 +241,7 @@ export function RoomsTab() {
         </form>
         {error && <p className="form-error">{error}</p>}
       </div>
+      )}
 
       {loadError ? (
         <div className="form-error">
@@ -258,7 +275,7 @@ export function RoomsTab() {
               <tr>
                 {visibleCols.room_number && <th>Xona</th>}
                 {visibleCols.floor && <th>Qavat</th>}
-                {visibleCols.actions && <th>Amallar</th>}
+                {isAdmin && visibleCols.actions && <th>Amallar</th>}
               </tr>
             </thead>
             <tbody>
@@ -266,7 +283,7 @@ export function RoomsTab() {
                 <tr key={r.id}>
                   {visibleCols.room_number && <td data-label="Xona">{r.room_number}</td>}
                   {visibleCols.floor && <td data-label="Qavat">{r.floor}</td>}
-                  {visibleCols.actions && (
+                  {isAdmin && visibleCols.actions && (
                     <td data-label="Amallar">
                       <button className="btn btn-ghost btn-sm" onClick={() => setEditingRoom(r)} type="button">
                         Tahrirlash

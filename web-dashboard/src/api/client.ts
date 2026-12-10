@@ -102,6 +102,157 @@ export function triggerBlocked(blocked = true): void {
   onBlocked?.(blocked);
 }
 
+/**
+ * Turns whatever the server put in `detail` into one readable line.
+ *
+ * Our own errors send a string. FastAPI's request validation (422) sends an ARRAY of
+ * `{loc, msg, ...}` objects instead, and handing that to `new Error()` printed
+ * "[object Object]" in every form that surfaced it.
+ */
+/**
+ * The server words part of its errors in English (other clients match on those exact
+ * strings, so they stay as they are there). These are the ones a dashboard user can
+ * actually run into; anything not listed is shown as the server sent it.
+ */
+const SERVER_MESSAGE_UZ: Record<string, string> = {
+  'Invalid email or password': "Email yoki parol noto'g'ri",
+  'Too many login attempts, try again later':
+    "Juda ko'p urinish bo'ldi. Birozdan so'ng qayta urinib ko'ring.",
+  'Current password is incorrect': "Joriy parol noto'g'ri",
+  'Password must be at least 8 characters': "Parol kamida 8 belgidan iborat bo'lishi kerak",
+  'Password must be at most 72 bytes long': 'Parol juda uzun (ko\'pi bilan 72 bayt)',
+  'Email already registered': "Bu email allaqachon ro'yxatdan o'tgan",
+  'This room number already exists in this clinic': 'Bu raqamli xona klinikada allaqachon bor',
+  'device_id already registered': "Bu device_id allaqachon ro'yxatdan o'tgan",
+  'device_id: 1-29 ASCII letters, digits, hyphen or underscore':
+    "device_id: 1-29 ta lotin harfi, raqam, chiziqcha yoki pastki chiziq bo'lishi kerak",
+  'ev1527_code already bound in this clinic': "Bu tugma kodi klinikada allaqachon xonaga bog'langan",
+  'Clinic must keep at least one admin': 'Klinikada kamida bitta administrator qolishi kerak',
+  'Cannot delete your own account': "O'z hisobingizni o'chira olmaysiz",
+  'Call already acknowledged': 'Chaqiruv allaqachon qabul qilingan',
+  'Call is outside your assigned floors': 'Bu chaqiruv sizga biriktirilgan qavatda emas',
+  'A plan with this name already exists': 'Bunday nomli tarif allaqachon bor',
+  'Plan is assigned to clinics — archive it (is_active=false) instead of deleting':
+    "Tarif klinikalarga biriktirilgan — o'chirish o'rniga faolsizlantiring",
+  'Plan is archived — reactivate it first': 'Tarif arxivlangan — avval uni faollashtiring',
+  'Device already claimed': 'Qurilma allaqachon biriktirilgan',
+  'Chip already bound to a device': "Bu chip allaqachon qurilmaga bog'langan",
+  'Admin role required': 'Bu amal uchun administrator huquqi kerak',
+  'Superadmin role required': 'Bu amal uchun superadmin huquqi kerak',
+  'Clinic not found': 'Klinika topilmadi',
+  'Room not found': 'Xona topilmadi',
+  'Device not found': 'Qurilma topilmadi',
+  'Discovered device not found': 'Qurilma topilmadi',
+  'Staff not found': 'Xodim topilmadi',
+  'Plan not found': 'Tarif topilmadi',
+  'Button not found': 'Tugma topilmadi',
+  'Signal not found': 'Signal topilmadi',
+  'Call not found': 'Chaqiruv topilmadi',
+};
+
+/** The field names the server's 422 handler prints in front of pydantic's message. */
+const FIELD_LABEL_UZ: Record<string, string> = {
+  room_number: 'Xona raqami',
+  floor: 'Qavat',
+  device_id: 'Device ID',
+  ev1527_code: 'Tugma kodi',
+  email: 'Email',
+  name: 'Ism',
+  password: 'Parol',
+  amount: 'Summa',
+};
+
+/**
+ * A schema 422 arrives as "<field>: <pydantic's English sentence>". The field name is
+ * worth keeping -- it says which input to go back to -- but the sentence is not
+ * something a nurse or a clinic admin reads, so the few that a form can actually
+ * produce are said in Uzbek. Anything else falls through unchanged.
+ */
+function formatFieldMessage(detail: string): string | null {
+  const match = /^([a-z_]+): (.+)$/s.exec(detail);
+  if (!match) return null;
+  const label = FIELD_LABEL_UZ[match[1]];
+  if (!label) return null;
+  // A validator's own ValueError reaches us as "Value error, <text>"; ours are already
+  // written in Uzbek, so only the English wrapper is dropped.
+  const raw = match[2].replace(/^Value error, /, '');
+  const atMost = /^String should have at most (\d+) characters$/.exec(raw);
+  if (atMost) return `${label}: eng ko'pi bilan ${atMost[1]} ta belgi bo'lishi kerak`;
+  const atLeast = /^String should have at least (\d+) characters?$/.exec(raw);
+  if (atLeast) return `${label}: kamida ${atLeast[1]} ta belgi bo'lishi kerak`;
+  if (/^Field required$/.test(raw)) return `${label}: to'ldirilishi shart`;
+  if (/^Input should be a valid integer/.test(raw)) return `${label}: butun son bo'lishi kerak`;
+  return `${label}: ${raw}`;
+}
+
+export function formatErrorDetail(detail: unknown, status: number): string {
+  // 502-504 with no body is the proxy saying the API itself is not answering.
+  const fallback =
+    status >= 502 && status <= 504
+      ? `Server javob bermayapti (${status}). Birozdan so'ng qayta urinib ko'ring.`
+      : `Xato (${status})`;
+  if (typeof detail === 'string') {
+    if (!detail) return fallback;
+    // The 422 for a malformed address is pydantic's own English sentence.
+    if (/^email: value is not a valid email address/i.test(detail)) return "Email manzili noto'g'ri";
+    const mapped = SERVER_MESSAGE_UZ[detail];
+    if (mapped) return mapped;
+    return formatFieldMessage(detail) ?? detail;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const { loc, msg } = item as { loc?: unknown; msg?: unknown };
+          const field = Array.isArray(loc)
+            ? loc.filter((p) => p !== 'body' && p !== 'query' && p !== 'path').join('.')
+            : '';
+          const text = typeof msg === 'string' ? msg : '';
+          if (field && text) return `${field}: ${text}`;
+          return text || field;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    return parts.length ? `Noto'g'ri ma'lumot — ${parts.join('; ')}` : fallback;
+  }
+  if (detail && typeof detail === 'object') {
+    const { msg, message } = detail as { msg?: unknown; message?: unknown };
+    if (typeof msg === 'string' && msg) return msg;
+    if (typeof message === 'string' && message) return message;
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Asks the API whether the stored token is still accepted, with one ungated request.
+ *
+ * A WebSocket close is a poor witness for "this session is dead": the socket can be
+ * closed for reasons that have nothing to do with the token. Before a board wipes its
+ * own session and strands itself on the login page, it asks here -- and only an actual
+ * 401 counts as proof. Deliberately a bare fetch: it must not trigger the central
+ * 401/402 handlers by itself, the caller decides what the answer means.
+ */
+export async function verifySession(): Promise<'valid' | 'invalid' | 'unknown'> {
+  const token = getToken();
+  if (!token) return 'invalid';
+  try {
+    const resp = await fetch('/api/v1/calls/active', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (resp.status === 401) return 'invalid';
+    return resp.ok ? 'valid' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -114,9 +265,13 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
 
   // A 401 from login means wrong credentials, not an expired session — it must show
   // the server's message instead of silently wiping the (nonexistent) session.
-  const isLogin = path.startsWith('/api/v1/auth/login');
+  // Same for change-password: there the server answers 401 for a wrong CURRENT password.
+  // Treating that as a dead session logged a nurse out for a typo, with no message. If
+  // the token really has expired, the very next poll says so and logs out as usual.
+  const credentialCheck =
+    path.startsWith('/api/v1/auth/login') || path.startsWith('/api/v1/auth/change-password');
 
-  if (resp.status === 401 && !isLogin) {
+  if (resp.status === 401 && !credentialCheck) {
     clearToken();
     clearSession();
     onUnauthorized?.();
@@ -132,11 +287,15 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const data = isJson ? await resp.json().catch(() => null) : null;
 
   if (!resp.ok) {
-    const message = (data && (data.detail as string)) || `Xato (${resp.status})`;
-    throw new ApiError(resp.status, message);
+    throw new ApiError(resp.status, formatErrorDetail(data ? data.detail : null, resp.status));
   }
   return data as T;
 }
+
+const ADMIN_CLINICS_PAGE_SIZE = 500; // the server's maximum page
+const ADMIN_CLINICS_MAX_PAGES = 40; // a runaway-loop guard, not a business limit
+/** The server's maximum for GET /contact-requests, which cannot be paged past. */
+export const CONTACT_REQUESTS_LIMIT = 500;
 
 export const api = {
   login: (email: string, password: string) =>
@@ -207,7 +366,19 @@ export const api = {
     }),
 
   getAdminOverview: () => request<AdminOverview>('/api/v1/admin/overview'),
-  getAdminClinics: () => request<AdminClinic[]>('/api/v1/admin/clinics'),
+  /** Every clinic, not just the first page: the server caps one page (default 100), and
+   *  a clinic that fell off the end could be neither managed nor picked in a selector. */
+  getAdminClinics: async () => {
+    const all: AdminClinic[] = [];
+    for (let page = 0; page < ADMIN_CLINICS_MAX_PAGES; page += 1) {
+      const batch = await request<AdminClinic[]>(
+        `/api/v1/admin/clinics?limit=${ADMIN_CLINICS_PAGE_SIZE}&offset=${all.length}`
+      );
+      all.push(...batch);
+      if (batch.length < ADMIN_CLINICS_PAGE_SIZE) break;
+    }
+    return all;
+  },
   createAdminClinic: (input: { name: string }) =>
     request<AdminClinic>('/api/v1/admin/clinics', { method: 'POST', body: JSON.stringify(input) }),
   updateAdminClinic: (
@@ -308,7 +479,10 @@ export const api = {
     request<void>(`/api/v1/admin/devices/${devicePk}`, { method: 'DELETE' }),
 
   // ---- Contact requests (landing sahifadagi so'rovlar) ----
-  getContactRequests: () => request<ContactRequest[]>('/api/v1/contact-requests?limit=100'),
+  /** The route has no offset, so this asks for the largest page the server allows; the
+   *  tab says so when the list comes back full (see CONTACT_REQUESTS_LIMIT). */
+  getContactRequests: () =>
+    request<ContactRequest[]>(`/api/v1/contact-requests?limit=${CONTACT_REQUESTS_LIMIT}`),
   markContactRequestHandled: (id: number) =>
     request<ContactRequest>(`/api/v1/contact-requests/${id}/handled`, { method: 'POST' }),
 

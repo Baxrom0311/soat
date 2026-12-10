@@ -148,13 +148,32 @@ namespace NurseCall.Core
     /// </summary>
     public class ApiException : Exception
     {
-        public ApiException(int status, string message) : base($"ApiException({status}): {message}")
+        public ApiException(int status, string message, bool fromBackend = true)
+            : base($"ApiException({status}): {message}")
         {
             Status = status;
+            Detail = message;
+            FromBackend = fromBackend;
         }
 
+        /// <summary>
+        /// False when the error body was not the backend's own JSON error
+        /// shape -- nginx's HTML page, a captive portal, a proxy in the
+        /// middle. The status code of such an answer says nothing about
+        /// this session.
+        /// </summary>
+        public bool FromBackend { get; }
+
         public int Status { get; }
-        public bool IsUnauthorized => Status == 401;
+
+        /// <summary>The server's own wording (or this client's fallback), without the status prefix <see cref="Exception.Message"/> carries.</summary>
+        public string Detail { get; }
+        /// <summary>
+        /// Only a 401 the backend itself wrote. Signing a ward PC out is
+        /// not something an intermediary's error page gets to do: that one
+        /// is an outage ("unreachable"), and the alarm keeps its session.
+        /// </summary>
+        public bool IsUnauthorized => Status == 401 && FromBackend;
         public bool IsAlreadyAcknowledged => Status == 409;
     }
 

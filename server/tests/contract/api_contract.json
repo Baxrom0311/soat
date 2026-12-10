@@ -256,6 +256,20 @@
         "200": "list[UnassignedSignalOut]"
       }
     },
+    "GET /malumotlarni-ochirish": {
+      "params": [],
+      "body": null,
+      "responses": {
+        "200": null
+      }
+    },
+    "GET /maxfiylik": {
+      "params": [],
+      "body": null,
+      "responses": {
+        "200": null
+      }
+    },
     "GET /nurse_pic.png": {
       "params": [],
       "body": null,
@@ -264,6 +278,20 @@
       }
     },
     "HEAD /": {
+      "params": [],
+      "body": null,
+      "responses": {
+        "200": null
+      }
+    },
+    "HEAD /malumotlarni-ochirish": {
+      "params": [],
+      "body": null,
+      "responses": {
+        "200": null
+      }
+    },
+    "HEAD /maxfiylik": {
       "params": [],
       "body": null,
       "responses": {

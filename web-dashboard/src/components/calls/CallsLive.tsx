@@ -36,9 +36,19 @@ export function CallsLive({ calls, onAck, connStatus, now }: Props) {
 
       {ordered.length === 0 ? (
         <div className="calls-live__empty">
-          <p className="calls-live__empty-line">
-            <span className="dot dot--ok" aria-hidden="true" /> Faol chaqiruv yo{'ʻ'}q
-          </p>
+          {/* With no connection the list is merely unknown: "no active calls" would be
+              an all-clear nobody has checked (a page reloaded during an outage starts
+              empty and stays empty). */}
+          {connStatus === 'disconnected' ? (
+            <p className="calls-live__empty-line" role="alert">
+              <span className="dot dot--hollow" aria-hidden="true" /> Server bilan aloqa yo{'ʻ'}q — chaqiruvlar
+              ko{'ʻ'}rinmayapti
+            </p>
+          ) : (
+            <p className="calls-live__empty-line">
+              <span className="dot dot--ok" aria-hidden="true" /> Faol chaqiruv yo{'ʻ'}q
+            </p>
+          )}
           <p className="calls-live__empty-meta">
             {CONN_LABEL[connStatus]} · {clock}
           </p>

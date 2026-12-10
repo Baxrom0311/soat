@@ -1,6 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, triggerUnauthorized } from '../api/client';
+
+/** How long the success message stays up before the forced re-login. */
+const RELOGIN_DELAY_MS = 4000;
 
 export function ChangePasswordModal({ onClose }: { onClose: () => void }) {
   const [currentPassword, setCurrentPassword] = useState('');
@@ -9,6 +12,24 @@ export function ChangePasswordModal({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Changing the password revokes every session of this account server-side, this one
+  // included, so a re-login is unavoidable. It used to be forced in the same tick as
+  // the success state, which unmounted the modal before "password changed" was ever
+  // painted. Now the message is shown first and the sign-out follows it.
+  useEffect(() => {
+    if (!success) return;
+    const id = window.setTimeout(triggerUnauthorized, RELOGIN_DELAY_MS);
+    return () => window.clearTimeout(id);
+  }, [success]);
+
+  function handleClose() {
+    if (success) {
+      triggerUnauthorized();
+      return;
+    }
+    onClose();
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -25,24 +46,31 @@ export function ChangePasswordModal({ onClose }: { onClose: () => void }) {
     try {
       await api.changePassword(currentPassword, newPassword);
       setSuccess(true);
-      triggerUnauthorized();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Server bilan aloqa xato');
+      if (err instanceof ApiError && err.status === 401) {
+        // The server answers a wrong CURRENT password with 401; that is a typo, not an
+        // expired session, and must be said in the form.
+        setError("Joriy parol noto'g'ri");
+      } else {
+        setError(err instanceof ApiError ? err.message : 'Server bilan aloqa xato');
+      }
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay" onClick={handleClose}>
       <div className="modal glass" onClick={(e) => e.stopPropagation()}>
         <h3>Parolni o'zgartirish</h3>
         {success ? (
           <>
-            <p className="modal-success">Parol muvaffaqiyatli o'zgartirildi.</p>
+            <p className="modal-success">
+              Parol muvaffaqiyatli o'zgartirildi. Yangi parol bilan qayta kiring.
+            </p>
             <div className="modal-actions">
-              <button className="btn btn-primary" onClick={onClose} type="button">
-                Yopish
+              <button className="btn btn-primary" onClick={handleClose} type="button">
+                Qayta kirish
               </button>
             </div>
           </>

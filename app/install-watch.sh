@@ -15,7 +15,12 @@
 #
 set -euo pipefail
 
-ADB="${ADB:-$HOME/Library/Android/sdk/platform-tools/adb}"
+# adb: $ADB berilgan bo'lsa o'sha; aks holda PATH'dagi; u ham bo'lmasa macOS'dagi
+# Android Studio'ning standart joyi.
+if [ -z "${ADB:-}" ]; then
+  ADB="$(command -v adb || true)"
+  [ -n "$ADB" ] || ADB="$HOME/Library/Android/sdk/platform-tools/adb"
+fi
 APK="${APK:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build/outputs/apk/release/app-release.apk}"
 HOST="${1:-}"
 
@@ -54,22 +59,61 @@ say "O'rnatildi"
 "$ADB" -s "$HOST" shell dumpsys package uz.boos.nursecall \
   | grep -E "versionName|versionCode" | head -2 | sed 's/^/  /'
 
+# Start the app so the monitoring service is running again. `install -r` kills
+# the process and Android does not restart a sticky service after an update, so
+# without this an updated watch stays silent until somebody opens the app. (The
+# app also restarts itself on MY_PACKAGE_REPLACED; this covers a first install,
+# where the app has never run and receives no broadcasts yet.) The service is not
+# exported, so it is started through the launcher activity, which starts it.
+start_app() {
+  # `am start` exits 0 even when it could not start anything (it only prints
+  # "Error: ..."), so the output is what has to be checked, not the exit code.
+  local out
+  out=$("$ADB" -s "$HOST" shell am start -n uz.boos.nursecall/uz.soat.reminder.MainActivity 2>&1) || true
+  if [ -z "$out" ] || printf '%s' "$out" | grep -qiE 'error|exception'; then
+    printf '%s\n' "$out" | sed 's/^/  /' >&2
+    fail "ilovani ishga tushirib bo'lmadi — soatda NurseCall ilovasini qo'lda oching"
+  fi
+}
+say "Ilova ishga tushirilmoqda (kuzatuv xizmati)"
+start_app
+
 if [ "${2:-}" = "--sign-in" ]; then
   EMAIL="${3:-}"
   [ -n "$EMAIL" ] || fail "--sign-in uchun email kerak"
+  # Whatever happens below (including `fail`), the password does not outlive
+  # this script's use of it.
+  trap 'unset PASSWORD' EXIT
   read -rsp "  $EMAIL paroli: " PASSWORD; echo
 
   say "Serverdan token olinmoqda"
-  TOKEN=$(curl -s -X POST https://nurcecall.boos.uz/api/v1/auth/login \
-    -H 'Content-Type: application/json' \
-    -d "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}" \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin).get("access_token",""))')
+  # The password never appears on a command line (where `ps` would show it) and
+  # the body is built by a JSON encoder, so a quote or backslash in the password
+  # cannot break or alter the request: it goes python -> stdin -> curl.
+  #
+  # Inside `if`, so that a curl failure (no network, DNS, TLS) reaches the message
+  # below instead of `set -e -o pipefail` ending the script silently.
+  if RESPONSE=$(printf '%s' "$PASSWORD" \
+      | NC_EMAIL="$EMAIL" python3 -c 'import json,os,sys; sys.stdout.write(json.dumps({"email": os.environ["NC_EMAIL"], "password": sys.stdin.read()}))' \
+      | curl -sS --max-time 20 -X POST https://nurcecall.boos.uz/api/v1/auth/login \
+          -H 'Content-Type: application/json' --data-binary @-); then
+    unset PASSWORD
+  else
+    unset PASSWORD
+    fail "server javob bermadi — tarmoqni tekshiring (curl xatosi yuqorida)"
+  fi
+  TOKEN=$(printf '%s' "$RESPONSE" | python3 -c 'import sys,json
+try:
+    print(json.load(sys.stdin).get("access_token", ""))
+except Exception:
+    print("")')
   [ -n "$TOKEN" ] || fail "kirib bo'lmadi — email yoki parol noto'g'ri"
 
   # The receiver is protected by the DUMP permission, so adb can send this and
   # no other app on the watch can.
   "$ADB" -s "$HOST" shell am broadcast \
     -a uz.soat.reminder.CONFIGURE -p uz.boos.nursecall --es token "$TOKEN" >/dev/null
+  # The app is already running (started above); the token wakes its poll loop.
   say "Soat $EMAIL hisobi bilan kirdi"
   echo "  Chaqiruvni qabul qilganda tarixda shu hamshiraning ismi yoziladi."
 fi

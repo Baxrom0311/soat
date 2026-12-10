@@ -1,8 +1,15 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { api, ApiError } from '../../api/client';
 import type { AdminOverview, DailyStat, HourlyStat } from '../../api/types';
+import { fmtDuration } from '../../lib/format';
 
 const POLL_MS = 10000;
+
+const CLINIC_STATUS_LABEL: Record<string, string> = {
+  trial: 'Sinov',
+  active: 'Faol',
+  suspended: "To'xtatilgan",
+};
 
 export function AdminOverviewTab() {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -88,8 +95,13 @@ export function AdminOverviewTab() {
           </div>
           <p className="stat-value">{overview ? overview.clinics : '—'}</p>
           <div className="stat-sub">
-            <span className="badge-pill ok">Faol: {overview?.clinics_active ?? '—'}</span>
-            <span className="badge-pill info">Sinov: {overview ? overview.clinics - overview.clinics_active : '—'}</span>
+            {/* clinics_active is "not suspended" on the server (trial + active), so the
+                remainder is the SUSPENDED count -- it was being shown as "Sinov". The
+                overview carries no separate trial count to show. */}
+            <span className="badge-pill ok">Faol / sinov: {overview?.clinics_active ?? '—'}</span>
+            <span className="badge-pill warn">
+              To'xtatilgan: {overview ? overview.clinics - overview.clinics_active : '—'}
+            </span>
           </div>
         </div>
 
@@ -141,7 +153,10 @@ export function AdminOverviewTab() {
             {overview ? overview.active_calls_total : '—'}
           </p>
           <div className="stat-sub">
-            {overview && overview.active_calls_total > 0 ? (
+            {!overview ? (
+              // Not loaded (or the request failed): "all closed" would be a guess.
+              <span className="badge-pill info">Ma'lumot yo'q</span>
+            ) : overview.active_calls_total > 0 ? (
               <span className="badge-pill warn">Shoshilinch chaqiruv kutmoqda</span>
             ) : (
               <span className="badge-pill ok">Barcha chaqiruvlar yopilgan</span>
@@ -179,7 +194,7 @@ export function AdminOverviewTab() {
           </div>
           <p className="stat-value stat-ok">
             {overview?.avg_response_seconds_overall !== null && overview?.avg_response_seconds_overall !== undefined
-              ? `${Math.round(overview.avg_response_seconds_overall)}s`
+              ? fmtDuration(overview.avg_response_seconds_overall)
               : '—'}
           </p>
           <div className="stat-sub">
@@ -208,10 +223,6 @@ export function AdminOverviewTab() {
               <div className="chart-legend-item">
                 <span className="legend-dot" style={{ background: '#a855f7' }} />
                 <span>Klinikalar</span>
-              </div>
-              <div className="chart-legend-item">
-                <span className="legend-dot" style={{ background: '#22c55e' }} />
-                <span>Chaqiruvlar</span>
               </div>
             </div>
           </div>
@@ -528,8 +539,8 @@ export function AdminOverviewTab() {
         </div>
       </div>
 
-      <div className="table-responsive">
-        <table className="table">
+      <div className="table-wrap glass">
+        <table>
           <thead>
             <tr>
               <th>#</th>
@@ -558,13 +569,13 @@ export function AdminOverviewTab() {
                   const sec = Math.round(speed);
                   if (sec <= 30) {
                     speedClass = 'fast';
-                    speedLabel = `⚡ ${sec} soniya (Tezkor)`;
+                    speedLabel = `⚡ ${fmtDuration(sec)} (Tezkor)`;
                   } else if (sec <= 60) {
                     speedClass = 'moderate';
-                    speedLabel = `⏱ ${sec} soniya (O'rtacha)`;
+                    speedLabel = `⏱ ${fmtDuration(sec)} (O'rtacha)`;
                   } else {
                     speedClass = 'slow';
-                    speedLabel = `⚠️ ${sec} soniya (Sekin)`;
+                    speedLabel = `⚠️ ${fmtDuration(sec)} (Sekin)`;
                   }
                 }
 
@@ -573,12 +584,12 @@ export function AdminOverviewTab() {
                     <td data-label="#" style={{ width: '40px', color: 'var(--text-3)', fontFamily: 'var(--font-mono)' }}>
                       {idx + 1}
                     </td>
-                    <td data-label="Klinika">
+                    <td data-label="Klinika" className="cell-wrap">
                       <strong>{c.name}</strong>
                     </td>
                     <td data-label="Holati">
                       <span className={`sub-pill ${c.status.toLowerCase()}`}>
-                        {c.status}
+                        {CLINIC_STATUS_LABEL[c.status.toLowerCase()] ?? c.status}
                       </span>
                     </td>
                     <td data-label="Xonalar" style={{ fontFamily: 'var(--font-mono)' }}>

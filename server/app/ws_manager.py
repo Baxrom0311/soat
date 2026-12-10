@@ -1,13 +1,31 @@
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import datetime
 
 from fastapi import WebSocket
 
 from app.enums import StaffRole
 
+logger = logging.getLogger(__name__)
+
 SEND_TIMEOUT_SECONDS = 5
+CLOSE_TIMEOUT_SECONDS = 2
+
+# Close codes the clients act on. They must stay distinct: a client that is told 4401
+# throws its session away and shows the login screen, which is right when the token or
+# the account is really gone and badly wrong when the database merely hiccuped -- a ward
+# board would log itself out mid-shift over a failed SELECT.
+WS_CLOSE_UNAUTHORIZED = 4401  # the token/user is really invalid: sign in again
+WS_CLOSE_TRY_AGAIN = 4503  # authority could not be CHECKED (DB read failed): reconnect
+WS_CLOSE_SEND_FAILED = 1011  # a send to this socket failed or timed out: reconnect
+
+# Events about the unassigned-signals list, which only an admin can read over REST
+# (routers/unassigned.py). They are clinic-wide, not floor-scoped, so without this they
+# went to every nurse's socket too -- EV1527 codes and receiver ids she has no route to.
+ADMIN_ONLY_EVENT_TYPES = frozenset({"unassigned_signal", "unassigned_removed"})
 
 
 def _json_default(value: object) -> str:
@@ -90,21 +108,29 @@ class ConnectionManager:
         try:
             authority = await validator()
         except Exception:
-            # A failed DB read must not leave a stream authorized indefinitely.
-            authority = None
+            # A failed DB read must not leave a stream authorized indefinitely, so the
+            # socket is still dropped -- but with the "try again" code, not the "you are
+            # signed out" one: nothing was learned about the token, and the client
+            # should reconnect rather than discard a session that is probably fine.
+            logger.warning("Could not revalidate a call stream; closing it for a reconnect", exc_info=True)
+            self.disconnect(ws, clinic_id)
+            await ws.close(code=WS_CLOSE_TRY_AGAIN)
+            return False
         if authority is None:
             self.disconnect(ws, clinic_id)
-            await ws.close(code=4401)
+            await ws.close(code=WS_CLOSE_UNAUTHORIZED)
             return False
         self.meta[ws] = authority
         return True
 
-    def _should_receive(self, ws: WebSocket, floor: int | None) -> bool:
-        if floor is None:
-            return True
+    def _should_receive(self, ws: WebSocket, floor: int | None, *, admin_only: bool = False) -> bool:
         # Sockets flagged by mark_staff_dirty are revalidated before this filter runs.
         role, floors = self.meta.get(ws, ("", []))
         if role in (StaffRole.ADMIN.value, StaffRole.SUPERADMIN.value):
+            return True
+        if admin_only:
+            return False
+        if floor is None:
             return True
         if not floors:
             return True
@@ -132,24 +158,38 @@ class ConnectionManager:
             return
         recipients = list(conns)
         payload = json.dumps(message, default=_json_default)
+        # Decided from the message itself, so it holds on every path an event takes: the
+        # fast path here and the dispatcher replaying another process's outbox row.
+        admin_only = message.get("type") in ADMIN_ONLY_EVENT_TYPES
 
-        async def _send(ws: WebSocket) -> WebSocket | None:
+        async def _send(ws: WebSocket) -> tuple[WebSocket, bool] | None:
+            """None when the socket is fine; otherwise (socket, needs_closing)."""
             try:
                 if ws not in self.meta:
-                    return ws  # never registered, or disconnected mid-broadcast
+                    return ws, False  # never registered, or disconnected mid-broadcast
                 if ws in self.dirty and not await self.revalidate(ws, clinic_id):
-                    return ws
-                if not self._should_receive(ws, floor):
+                    return ws, False  # revalidate already closed it with its own code
+                if not self._should_receive(ws, floor, admin_only=admin_only):
                     return None
                 await asyncio.wait_for(ws.send_text(payload), timeout=SEND_TIMEOUT_SECONDS)
                 return None
             except Exception:
-                return ws
+                return ws, True
 
-        dead = await asyncio.gather(*(_send(ws) for ws in recipients), return_exceptions=False)
-        for ws in dead:
-            if ws is not None:
-                self.disconnect(ws, clinic_id)
+        results = await asyncio.gather(*(_send(ws) for ws in recipients), return_exceptions=False)
+        for result in results:
+            if result is None:
+                continue
+            ws, needs_closing = result
+            self.disconnect(ws, clinic_id)
+            if needs_closing:
+                # Dropping it from the manager alone left the connection open but deaf:
+                # the client still saw a live socket, so its polling fallback never
+                # started, and every event until the route's next 30-second wake-up was
+                # simply missed. Closing it is what makes the client reconnect and
+                # reload. Bounded and best-effort -- the socket is already misbehaving.
+                with suppress(Exception):
+                    await asyncio.wait_for(ws.close(code=WS_CLOSE_SEND_FAILED), timeout=CLOSE_TIMEOUT_SECONDS)
 
 
 manager = ConnectionManager()

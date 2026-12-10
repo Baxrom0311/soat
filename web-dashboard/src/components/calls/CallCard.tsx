@@ -29,13 +29,19 @@ export function CallCard({ roomNumber, floor, createdAt, size = 'desk', onAck, n
   }, [now]);
 
   const [busy, setBusy] = useState(false);
+  const [ackError, setAckError] = useState(false);
   const step = ageStep(createdAt, now);
 
   async function handleAck() {
     if (!onAck || busy) return;
     setBusy(true);
+    setAckError(false);
     try {
       await onAck();
+    } catch {
+      // The card is still on the board, so the call is still waiting -- say so, rather
+      // than let the button quietly flip back as if nothing had been pressed.
+      setAckError(true);
     } finally {
       setBusy(false);
     }
@@ -60,6 +66,11 @@ export function CallCard({ roomNumber, floor, createdAt, size = 'desk', onAck, n
           <button type="button" className="call-card__slab" onClick={handleAck} disabled={busy}>
             {busy ? 'Yuborilmoqda…' : 'Tasdiqlash'}
           </button>
+        )}
+        {ackError && (
+          <p className="call-card__error" role="alert">
+            Tasdiqlab bo{'ʻ'}lmadi — qayta urinib ko{'ʻ'}ring
+          </p>
         )}
       </div>
     </article>

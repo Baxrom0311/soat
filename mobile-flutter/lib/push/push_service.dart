@@ -67,6 +67,9 @@ NotificationDetails _callDetails({bool silent = false}) => NotificationDetails(
     category: AndroidNotificationCategory.alarm,
     audioAttributesUsage: AudioAttributesUsage.alarm,
     silent: silent,
+    // Wakes the screen and shows the call over the lock screen. Not for the
+    // quiet copy posted while the app is already open and ringing by itself.
+    fullScreenIntent: !silent,
     // Flag 4 = Notification.FLAG_INSISTENT: loops sound & vibration continuously like an alarm clock
     additionalFlags: silent ? null : Int32List.fromList(<int>[4]),
     // Stays until the call is dealt with rather than being swiped away in a
@@ -78,18 +81,30 @@ NotificationDetails _callDetails({bool silent = false}) => NotificationDetails(
   ),
 );
 
-/// Reject delayed notifications for a signed-out or different nurse, even offline.
-Future<bool> _belongsToSession(Map<String, dynamic> data) async {
+/// Whether a push is for the nurse signed in on this phone, given what the
+/// keystore holds.
+///
+/// Says no only when it *knows*: notifications switched off, nobody signed in,
+/// another clinic, another nurse. Anything it cannot read -- a session that
+/// does not parse, a token with no readable subject -- counts as yes. The two
+/// mistakes are not the same size: a stray alert for the previous nurse is a
+/// nuisance, a real call dropped because a JSON field moved is a patient
+/// nobody goes to, and it would be dropped without a trace.
+bool pushBelongsToSession(
+  Map<String, dynamic> data, {
+  required String? pushSetting,
+  required String? rawSession,
+}) {
+  if (pushSetting == 'off') return false;
+  if (rawSession == null) return false;
   try {
-    const storage = FlutterSecureStorage();
-    if (await storage.read(key: 'nursecall.push') == 'off') return false;
-    final raw = await storage.read(key: 'nursecall.session');
-    if (raw == null) return false;
-    final session = jsonDecode(raw) as Map<String, dynamic>;
+    final session = jsonDecode(rawSession) as Map<String, dynamic>;
     if (data['clinic_id'] != null &&
         data['clinic_id'].toString() != session['clinic_id'].toString()) {
       return false;
     }
+    final staff = data['staff_id'];
+    if (staff == null) return true;
     final token = session['access_token'] as String;
     final claims =
         jsonDecode(
@@ -98,15 +113,46 @@ Future<bool> _belongsToSession(Map<String, dynamic> data) async {
               ),
             )
             as Map;
-    if (data['staff_id'] != null &&
-        data['staff_id'].toString() != claims['sub'].toString()) {
-      return false;
-    }
-    return true;
+    final subject = claims['sub'];
+    return subject == null || staff.toString() == subject.toString();
   } catch (_) {
-    return false;
+    return true; // when unsure, ring
   }
 }
+
+/// Reject delayed notifications for a signed-out or different nurse, even
+/// offline -- and ring when the keystore itself cannot be asked.
+Future<bool> _belongsToSession(Map<String, dynamic> data) async {
+  String? pushSetting;
+  String? rawSession;
+  try {
+    const storage = FlutterSecureStorage();
+    pushSetting = await storage.read(key: 'nursecall.push');
+    rawSession = await storage.read(key: 'nursecall.session');
+  } catch (_) {
+    return true;
+  }
+  return pushBelongsToSession(
+    data,
+    pushSetting: pushSetting,
+    rawSession: rawSession,
+  );
+}
+
+/// The call notifications that are showing for calls no longer waiting.
+///
+/// The alarm service's own notification is listed alongside them and is never
+/// a call: it used to be "cancelled" on every refresh, and would have been
+/// mistaken for a call the day a call id matched its id.
+List<int> staleCallNotificationIds(
+  Iterable<ActiveNotification> shown,
+  Set<int> activeIds,
+) => [
+  for (final n in shown)
+    if (n.id case final id?
+        when n.channelId != alarmServiceChannelId && !activeIds.contains(id))
+      id,
+];
 
 /// Must match SERVICE_CHANNEL_ID in CallAlarm.kt.
 const String alarmServiceChannelId = 'nursecall_alarm_service';
@@ -176,8 +222,23 @@ Future<void> handleBackgroundMessage(RemoteMessage message) async {
 
 /// Registers this phone for call notifications and keeps the server's copy of
 /// its token current.
-class PushService {
-  PushService(this._api);
+class PushService extends ChangeNotifier {
+  PushService(
+    this._api, {
+    this.attemptTimeout = const Duration(seconds: 45),
+    @visibleForTesting Future<void> Function()? initializer,
+  }) : _initializer = initializer;
+
+  /// How long one attempt to register may take before it is counted as
+  /// failed. Generous, because the permission prompt is part of it and a
+  /// nurse may be reading it -- but finite: an attempt stuck inside Play
+  /// Services used to stay "in progress" for ever, so nothing ever said this
+  /// phone would not ring, and every later sign-in waited on the same stuck
+  /// attempt instead of making its own.
+  final Duration attemptTimeout;
+
+  /// Stands in for [init] in tests, where there is no Firebase to start.
+  final Future<void> Function()? _initializer;
 
   final ApiClient _api;
   final _local = FlutterLocalNotificationsPlugin();
@@ -190,6 +251,12 @@ class PushService {
   /// the app can open on that call rather than wherever it was left.
   void Function(int callId)? onCallTapped;
 
+  /// Called when a call (or its cancellation) arrives while the app is open.
+  /// The copy of the alert posted then is silent, because the feed is the
+  /// thing that rings in the foreground -- so the feed has to be told now
+  /// rather than find out at its next poll.
+  void Function()? onForegroundCall;
+
   bool _ready = false;
   bool _wanted = false;
   int _generation = 0;
@@ -198,9 +265,29 @@ class PushService {
   Future<void>? _initializing;
   StreamSubscription<RemoteMessage>? _openedSub;
 
+  bool _failed = false;
+  bool _disposed = false;
+  DateTime? _registeredAt;
+
+  /// The server's copy is refreshed this often even when nothing has changed
+  /// here. It is an upsert, so it costs one small request, and it is the only
+  /// thing that puts a registration back after the server has lost it.
+  static const Duration reRegisterEvery = Duration(minutes: 30);
+
   /// True once a token has been handed to the server. Exposed so the UI can say
   /// "this phone will not ring" rather than letting a nurse assume it will.
   bool get registered => _token != null;
+
+  bool get wanted => _wanted;
+
+  /// True when this phone is meant to ring, an attempt to register it has
+  /// finished, and it did not work. False while the first attempt is still
+  /// out, so the warning does not flash on every launch.
+  bool get registrationFailed => _wanted && _token == null && _failed;
+
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
 
   Future<void> init() =>
       _initializing ??= _init().whenComplete(() => _initializing = null);
@@ -268,6 +355,7 @@ class PushService {
     } else {
       unregister();
     }
+    _changed();
   }
 
   Future<void> register() {
@@ -276,10 +364,29 @@ class PushService {
   }
 
   Future<void> _register() {
-    if (!_wanted || _token != null) return Future.value();
-    return _registration ??= _registerOnce().whenComplete(
-      () => _registration = null,
-    );
+    if (!_wanted) return Future.value();
+    final at = _registeredAt;
+    if (_token != null &&
+        at != null &&
+        DateTime.now().difference(at) < reRegisterEvery) {
+      return Future.value();
+    }
+    final generation = _generation;
+    return _registration ??= _registerOnce()
+        .timeout(
+          attemptTimeout,
+          onTimeout: () {
+            debugPrint('Push ro‘yxati: urinish vaqti tugadi');
+            if (_wanted && generation == _generation && _token == null) {
+              _attemptFailed();
+            }
+          },
+        )
+        // Cleared on a timeout as well, so the next minute's retry is a new
+        // attempt rather than another wait on this one. If the stuck attempt
+        // does come back later it still registers the phone; the server's
+        // side is an upsert, so two attempts landing is harmless.
+        .whenComplete(() => _registration = null);
   }
 
   Future<void> _registerOnce() async {
@@ -287,16 +394,21 @@ class PushService {
     final credential = _api.accessToken;
     if (credential == null) return;
     try {
-      await init();
-      if (!_ready || !_wanted || generation != _generation) return;
+      await (_initializer ?? init)();
+      if (!_wanted || generation != _generation) return;
+      if (!_ready) return _attemptFailed();
       final token = await FirebaseMessaging.instance.getToken();
-      if (token == null || !_wanted || generation != _generation) return;
+      if (!_wanted || generation != _generation) return;
+      if (token == null) return _attemptFailed();
       await _api.registerPushToken(token);
       if (!_wanted || generation != _generation) {
         await _api.unregisterPushToken(token, accessToken: credential);
         return;
       }
       _token = token;
+      _registeredAt = DateTime.now();
+      _failed = false;
+      _changed();
       await _refreshSub?.cancel();
       _refreshSub = FirebaseMessaging.instance.onTokenRefresh.listen((_) {
         _token = null;
@@ -305,7 +417,13 @@ class PushService {
     } catch (e) {
       debugPrint('Push ro‘yxati yangilanmadi: $e');
       // A timer retries while this session still wants notifications.
+      if (_wanted && generation == _generation) _attemptFailed();
     }
+  }
+
+  void _attemptFailed() {
+    _failed = true;
+    _changed();
   }
 
   Future<void> unregister() async {
@@ -315,9 +433,17 @@ class PushService {
     _retry = null;
     await _refreshSub?.cancel();
     _refreshSub = null;
-    await _registration;
+    // Bounded: a registration stuck inside Play Services must not hold a
+    // sign-out open. One that finishes later sees the generation has moved on
+    // and withdraws its own token.
+    try {
+      await _registration?.timeout(const Duration(seconds: 5));
+    } catch (_) {}
     final token = _token;
     _token = null;
+    _registeredAt = null;
+    _failed = false;
+    _changed();
     if (token != null) {
       try {
         await _api.unregisterPushToken(token);
@@ -336,33 +462,52 @@ class PushService {
   Future<void> reconcile(Set<int> activeIds) async {
     if (!_ready || !_wanted) return;
     try {
-      for (final notification in await _local.getActiveNotifications()) {
-        final id = notification.id;
-        if (id != null && !activeIds.contains(id)) await _local.cancel(id: id);
+      final shown = await _local.getActiveNotifications();
+      final stale = staleCallNotificationIds(shown, activeIds);
+      for (final id in stale) {
+        await _local.cancel(id: id);
       }
+      if (stale.isNotEmpty) await _syncLockScreen();
     } catch (_) {}
   }
 
   /// Android does not display FCM notifications while the app is in the
   /// foreground, so it is posted by hand. Without this, a nurse looking at
   /// another screen in this same app would get nothing at all.
-  Future<void> _showForeground(RemoteMessage m) async {
-    if (!_wanted || !await _belongsToSession(m.data)) return;
-    if (m.data['type'] == 'ack') {
-      final id = int.tryParse(m.data['call_id'] ?? '');
+  Future<void> _showForeground(RemoteMessage m) =>
+      handleForeground(m.data, fallbackId: m.hashCode);
+
+  @visibleForTesting
+  Future<void> handleForeground(
+    Map<String, dynamic> data, {
+    int? fallbackId,
+  }) async {
+    if (!_wanted || !await _belongsToSession(data)) return;
+    // Before anything else: what is posted below is silent, so the sound for
+    // this call depends on the feed hearing about it.
+    onForegroundCall?.call();
+    if (data['type'] == 'ack') {
+      final id = int.tryParse(data['call_id']?.toString() ?? '');
       if (id != null) await clearCall(id);
       return;
     }
-    final room = m.data['room_number'];
+    final room = data['room_number'];
     if (room == null) return;
-    final floor = m.data['floor'];
-    await _local.show(
-      id: int.tryParse(m.data['call_id']?.toString() ?? '') ?? m.hashCode,
-      title: m.data['title'] ?? 'Xona $room chaqirdi!',
-      body: m.data['body'] ?? (floor == null ? null : '$floor-qavat'),
-      notificationDetails: _callDetails(silent: true),
-      payload: m.data['call_id']?.toString(),
-    );
+    final floor = data['floor'];
+    try {
+      await _local.show(
+        id:
+            int.tryParse(data['call_id']?.toString() ?? '') ??
+            fallbackId ??
+            room.hashCode,
+        title: data['title'] ?? 'Xona $room chaqirdi!',
+        body: data['body'] ?? (floor == null ? null : '$floor-qavat'),
+        notificationDetails: _callDetails(silent: true),
+        payload: data['call_id']?.toString(),
+      );
+    } catch (e) {
+      debugPrint('Bildirishnoma ko‘rsatilmadi: $e');
+    }
   }
 
   void _handleMessageTap(RemoteMessage m) =>
@@ -380,6 +525,21 @@ class PushService {
     try {
       await _local.cancel(id: callId);
     } catch (_) {}
+    await _syncLockScreen();
+  }
+
+  static const _alarmPlatform = MethodChannel('uz.boos.nursecall/alarm');
+
+  /// The activity shows over the lock screen only while a call is ringing,
+  /// and a ringing notification counts. Taking one down is therefore a moment
+  /// to tell it, or a phone answered from the lock screen would stay open
+  /// until it was next resumed.
+  Future<void> _syncLockScreen() async {
+    try {
+      await _alarmPlatform.invokeMethod('syncLockScreen');
+    } catch (_) {
+      // A desk build, tests, or a native side older than this call.
+    }
   }
 
   static const _platform = MethodChannel('uz.boos.nursecall/settings');
@@ -412,12 +572,38 @@ class PushService {
     } catch (_) {}
   }
 
+  /// Opens the screen where [state]'s problem is actually fixed: the volume
+  /// sliders for a silenced alarm stream, the app's own page for a battery
+  /// restriction, the call channel for everything else.
+  Future<void> openFixFor(NotificationState state) async {
+    final method = !state.appEnabled
+        ? null
+        : state.alarmVolume == 0
+        ? 'openSoundSettings'
+        : state.backgroundRestricted
+        ? 'openAppSettings'
+        // Last, matching the order in NotificationState.problem: this one is
+        // only ever the reported problem once nothing above it is wrong.
+        : !state.fullScreenAllowed
+        ? 'openFullScreenSettings'
+        : null;
+    if (method == null) return openSystemSettings();
+    try {
+      await _platform.invokeMethod(method);
+    } catch (_) {
+      await openSystemSettings();
+    }
+  }
+
+  @override
   void dispose() {
+    _disposed = true;
     _wanted = false;
     ++_generation;
     _retry?.cancel();
     _openedSub?.cancel();
     _refreshSub?.cancel();
     _foregroundSub?.cancel();
+    super.dispose();
   }
 }

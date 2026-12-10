@@ -15,16 +15,78 @@ NotificationState _state({
   int channelImportance = 4,
   bool dndActive = false,
   bool canBypassDnd = true,
+  bool fullScreenAllowed = true,
 }) => NotificationState(
   appEnabled: appEnabled,
   channelExists: channelExists,
   channelImportance: channelImportance,
   dndActive: dndActive,
   canBypassDnd: canBypassDnd,
+  fullScreenAllowed: fullScreenAllowed,
 );
 
 void main() {
   group('NotificationState', () {
+    test('a revoked lock-screen permission is reported, not swallowed', () {
+      // Android 14 grants the full-screen intent only to apps Play has accepted
+      // as alarm or call apps, and the nurse can take it away afterwards. Nothing
+      // throws when she does: the call still sounds, but a locked phone in a
+      // pocket stops showing the room number, and the app used to have no idea.
+      final s = _state(fullScreenAllowed: false);
+      expect(s.lockScreenProblem, contains('Qulflangan ekranda'));
+      // Not in `problem`: that one is reserved for a call nobody can hear.
+      expect(s.problem, isNull);
+    });
+
+    test('losing the lock screen does not claim the call is inaudible', () {
+      // willAlert is about hearing the call. The sound is untouched here, so
+      // saying otherwise would send a nurse hunting for a volume problem that
+      // does not exist.
+      expect(_state(fullScreenAllowed: false).willAlert, isTrue);
+    });
+
+    test('a problem that actually silences the call outranks the lock screen', () {
+      final s = _state(appEnabled: false, fullScreenAllowed: false);
+      expect(
+        ringProblem(pushEnabled: true, registrationFailed: false, notif: s),
+        contains('Bildirishnomalar'),
+      );
+    });
+
+    test('a phone that never registered outranks the lock screen too', () {
+      // Both are wrong at once. The nurse must hear about the calls that are
+      // not coming at all before the ones that come without lighting the screen.
+      final s = _state(fullScreenAllowed: false);
+      expect(
+        ringProblem(pushEnabled: true, registrationFailed: true, notif: s),
+        contains('ro‘yxatdan o‘tmadi'),
+      );
+    });
+
+    test('the lock screen is reported when it is the only thing wrong', () {
+      expect(
+        ringProblem(
+          pushEnabled: true,
+          registrationFailed: false,
+          notif: _state(fullScreenAllowed: false),
+        ),
+        contains('Qulflangan ekranda'),
+      );
+    });
+
+    test('a native side that does not know the key is not read as broken', () {
+      // An older build of the Android half omits fullScreenAllowed entirely.
+      // Absent must mean "unknown, assume fine", never "the lock screen is dead".
+      final s = NotificationState.fromMap({
+        'appEnabled': true,
+        'channelExists': true,
+        'channelImportance': 4,
+      });
+      expect(s.fullScreenAllowed, isTrue);
+      expect(s.problem, isNull);
+      expect(s.lockScreenProblem, isNull);
+    });
+
     test('a healthy handset reports no problem', () {
       final s = _state();
       expect(s.willAlert, isTrue);

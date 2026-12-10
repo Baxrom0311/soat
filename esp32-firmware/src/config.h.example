@@ -6,8 +6,9 @@
 // Bu faylni "config.h" nomiga ko'chiring va o'z qiymatlaringizni kiriting:
 //   cp src/config.h.example src/config.h
 //
-// "config.h" fayli .gitignore ichida bo'lishi kerak (haqiqiy device key
-// git repoga tushib qolmasligi uchun).
+// "config.h" fayli esp32-firmware/.gitignore ichida — git repoga tushmaydi
+// (haqiqiy parol/device key repoga tushib qolmasligi uchun). CI ham aynan
+// shu namuna faylni config.h qilib ko'chirib kompilyatsiya qiladi.
 //
 // DIQQAT: WiFi SSID/parol endi bu yerda saqlanmaydi — birinchi yoqilganda
 // qurilma captive-portal (WiFiManager) ochadi va o'rnatuvchi telefondan
@@ -23,11 +24,17 @@
 // ============================================================================
 
 // ---- Sozlash captive-portali (WiFiManager) ----
-// Birinchi yoqilganda (yoki BOOT tugmasi bilan WiFi reset qilingandan keyin)
-// qurilma shu nomli AP ochadi. Bo'sh qoldirilsa, standart "NurseCall-<chip ID>" ishlatiladi.
+// Birinchi yoqilganda (yoki saqlangan WiFi'ga ulanib bo'lmaganda) qurilma shu
+// nomli AP ochadi. Bo'sh qoldirilsa "NurseCall-<chip ID>" ishlatiladi;
+// to'ldirilsa ham oxiriga chip ID'ning so'nggi 4 belgisi qo'shiladi
+// ("<nom>-a1b2"), shunda bir nechta qurilma bir vaqtda portal ochsa ham
+// har birining SSID'si noyob bo'ladi.
 #define SETUP_AP_NAME ""
-// Shu AP'ga ulanish paroli (kamida 8 belgi):
-#define SETUP_AP_PASSWORD "nursecall123"
+// Shu AP'ga ulanish paroli (kamida 8 belgi — qisqa bo'lsa kompilyatsiya
+// to'xtaydi). BU NAMUNA QIYMAT: o'z config.h faylingizda albatta o'zgartiring.
+// Shaxsiy ma'lumot (telefon raqami va h.k.) ishlatmang. config.h git'ga
+// tushmaydi (esp32-firmware/.gitignore).
+#define SETUP_AP_PASSWORD "CHANGE-ME-setup-password"
 
 // ---- Backend server ----
 // Markaziy nurse-call backend (FastAPI), HTTPS orqali (root_ca.h'dagi

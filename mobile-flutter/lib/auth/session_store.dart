@@ -56,8 +56,22 @@ class SavedAccount {
 /// the behaviour we want -- an unreadable token means the nurse signs in again,
 /// which is recoverable, where an exception on launch is not.
 class SessionStore extends ChangeNotifier {
-  SessionStore(this._api, {FlutterSecureStorage? storage})
-    : _storage = storage ?? const FlutterSecureStorage();
+  SessionStore(
+    this._api, {
+    FlutterSecureStorage? storage,
+    this.cleanupTimeout = const Duration(seconds: 12),
+    this.renewEvery = const Duration(hours: 12),
+  }) : _storage = storage ?? const FlutterSecureStorage();
+
+  /// How long [beforeSignOut] may take. Signing out is a promise that this
+  /// phone stops acting as the nurse; it must not wait on a push service or a
+  /// watch that never answers.
+  final Duration cleanupTimeout;
+
+  /// The least time between two renewals. A ninety-day token does not need a
+  /// new copy every time the app comes to the front.
+  final Duration renewEvery;
+  DateTime? _renewedAt;
 
   static const _key = 'nursecall.session';
   static const _savedAccountsKey = 'nursecall.saved_accounts';
@@ -110,7 +124,8 @@ class SessionStore extends ChangeNotifier {
             ?.map((e) => SavedAccount.fromJson(e as Map<String, dynamic>))
             .toList();
         if (list != null) {
-          _savedAccounts = list..sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
+          _savedAccounts = list
+            ..sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
         }
         // Older builds stored each account's password here. Rewrite the list
         // without them the first time this build starts.
@@ -200,12 +215,20 @@ class SessionStore extends ChangeNotifier {
   /// exception is 401, which the caller's own unauthorized handling covers
   /// anyway; here it simply means the stored session is already dead.
   Future<void> renew() async {
-    if (_session == null || _signingOut != null) return;
+    if (_session == null || _signingOut != null || _session!.isGuest) return;
+    final last = _renewedAt;
+    final now = DateTime.now();
+    if (last != null && now.difference(last) < renewEvery) return;
+    // Claimed before the request, so two resumes in a row send one.
+    _renewedAt = now;
     final generation = _generation;
     try {
       final s = await _api.refresh();
       if (generation == _generation) await _persist(s, generation);
-    } catch (_) {}
+    } catch (_) {
+      // Not renewed after all: the next resume may try again.
+      if (_renewedAt == now) _renewedAt = last;
+    }
   }
 
   Future<void> _persist(Session s, int generation) async {
@@ -240,9 +263,10 @@ class SessionStore extends ChangeNotifier {
     () async {
       try {
         // Unregister with the current credential before clearing the HTTP client.
-        await beforeSignOut?.call();
+        await beforeSignOut?.call().timeout(cleanupTimeout);
       } finally {
         _session = null;
+        _renewedAt = null;
         _api.setToken(null);
         try {
           await _store(() => _storage.delete(key: _key));

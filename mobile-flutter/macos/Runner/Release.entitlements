@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- Without this the App Sandbox refuses every outgoing connection and the
+	     app sits forever on "Ulanmoqda", with nothing in the log to say why: no
+	     API call, no WebSocket, no login. It is the one entitlement this client
+	     cannot work without. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>

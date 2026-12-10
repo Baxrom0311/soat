@@ -42,7 +42,7 @@ export function WallGrid({ calls, now }: { calls: ActiveCall[]; now?: Date }) {
         <div className="wall__overflow">
           <span className="wall__overflow-count">+{hidden.length}</span>
           <span className="wall__overflow-meta">
-            eng qadimgisi {elapsedLabel(hidden[hidden.length - 1].created_at, now)}
+            eng qadimgisi {elapsedLabel(hidden[0].created_at, now)}
           </span>
         </div>
       )}
@@ -53,10 +53,19 @@ export function WallGrid({ calls, now }: { calls: ActiveCall[]; now?: Date }) {
 export function WallView() {
   const [searchParams] = useSearchParams();
   const floorParam = searchParams.get('floor');
-  const targetFloor = floorParam ? parseInt(floorParam, 10) : null;
+  const parsedFloor = floorParam ? parseInt(floorParam, 10) : NaN;
+  const targetFloor = Number.isNaN(parsedFloor) ? null : parsedFloor;
 
   const { token } = useAuth();
-  const { activeCalls, connStatus, audioBlocked, unlockAudio, testSound } = useCallsFeed(token);
+  // The floor goes to the feed as well, not only to the grid below: otherwise this
+  // board sounded the alarm (and re-sounded it every 20s) for calls on floors it does
+  // not show, over a screen reading "no active calls".
+  const { activeCalls, connStatus, audioBlocked, unlockAudio, testSound } = useCallsFeed(
+    token,
+    false,
+    '',
+    targetFloor
+  );
   const [now, setNow] = useState(() => new Date());
   useWakeLock();
 
@@ -78,7 +87,7 @@ export function WallView() {
   }, []);
 
   const allCalls = [...activeCalls.values()];
-  const filteredCalls = targetFloor !== null && !isNaN(targetFloor)
+  const filteredCalls = targetFloor !== null
     ? allCalls.filter((c) => c.floor === targetFloor)
     : allCalls;
 
@@ -127,7 +136,13 @@ export function WallView() {
           <div className="wall__empty-clock">
             {hours}<span className="wall__clock-colon">:</span>{minutes}
           </div>
-          <div className="wall__empty-title">Faol chaqiruv yoʻq</div>
+          {/* Same rule as the desk board: without a connection an empty wall is not
+              an all-clear, it is a wall that cannot see. */}
+          <div className="wall__empty-title" role={connStatus === 'disconnected' ? 'alert' : undefined}>
+            {connStatus === 'disconnected'
+              ? 'Server bilan aloqa yoʻq — chaqiruvlar koʻrinmayapti'
+              : 'Faol chaqiruv yoʻq'}
+          </div>
           <div className="wall__empty-conn">
             <span className={dotClass} aria-hidden="true" />
             {connText}

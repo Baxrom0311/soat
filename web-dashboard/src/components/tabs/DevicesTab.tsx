@@ -1,19 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
 import type { Device, UnassignedSignal } from '../../api/types';
 import { CopyIcon, PlusIcon, WarningIcon } from '../Icons';
+import { DEVICE_ID_HINT, DEVICE_ID_MAX_LENGTH, DEVICE_ID_PATTERN } from '../../lib/deviceId';
 import { UnassignedTab } from './UnassignedTab';
 
-function fmtTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
+const fmtTime = fmtDateTime;
 
 function relTime(iso: string): string {
   const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -187,6 +181,7 @@ interface DevicesTabProps {
 }
 
 import { ColumnPicker, useColumnVisibility, type ColumnDef } from '../common/ColumnPicker';
+import { fmtDateTime } from '../../lib/format';
 
 type DeviceColKey = 'device_id' | 'floor' | 'status' | 'created_at' | 'last_seen' | 'actions';
 
@@ -200,6 +195,11 @@ const DEVICE_COLUMNS: ColumnDef<DeviceColKey>[] = [
 ];
 
 export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async () => {}, markLocalMutation = () => {} }: DevicesTabProps) {
+  // Registering, moving and deleting receivers, and pairing buttons, are admin-only on
+  // the server (require_admin). A nurse may read the list; showing her forms that can
+  // only ever answer 403 is not a feature.
+  const { session } = useAuth();
+  const isAdmin = session?.role === 'admin';
   const [viewMode, setViewMode] = useState<'all' | 'unassigned'>('all');
   const [devices, setDevices] = useState<Device[]>([]);
   const [search, setSearch] = useState('');
@@ -278,28 +278,30 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
           <h1 className="page-header-title">Qurilmalar va tugmalar</h1>
           <p className="page-header-desc">Klinikadagi ESP32 qurilmalari hamda biriktirilmagan signallar boshqaruvi.</p>
         </div>
-        <div className="segmented-control">
-          <button
-            type="button"
-            className={`segmented-btn ${viewMode === 'all' ? 'active' : ''}`}
-            onClick={() => setViewMode('all')}
-          >
-            Barchasi
-          </button>
-          <button
-            type="button"
-            className={`segmented-btn ${viewMode === 'unassigned' ? 'active' : ''}`}
-            onClick={() => setViewMode('unassigned')}
-          >
-            Biriktirilmagan
-            {unassignedCount > 0 && (
-              <span className="badge badge--attn">{unassignedCount}</span>
-            )}
-          </button>
-        </div>
+        {isAdmin && (
+          <div className="segmented-control">
+            <button
+              type="button"
+              className={`segmented-btn ${viewMode === 'all' ? 'active' : ''}`}
+              onClick={() => setViewMode('all')}
+            >
+              Barchasi
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${viewMode === 'unassigned' ? 'active' : ''}`}
+              onClick={() => setViewMode('unassigned')}
+            >
+              Biriktirilmagan
+              {unassignedCount > 0 && (
+                <span className="badge badge--attn">{unassignedCount}</span>
+              )}
+            </button>
+          </div>
+        )}
       </header>
 
-      {viewMode === 'unassigned' ? (
+      {isAdmin && viewMode === 'unassigned' ? (
         <UnassignedTab
           signals={unassignedSignals}
           refreshSignals={refreshUnassigned}
@@ -307,6 +309,7 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
         />
       ) : (
         <>
+          {isAdmin && (
           <div className="panel-card glass">
             <h3>
               <PlusIcon /> Yangi ESP32 qurilmasini ro'yxatdan o'tkazish
@@ -322,6 +325,9 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
                   type="text"
                   id="device_id"
                   placeholder="masalan: floor1-esp32-abc"
+                  maxLength={DEVICE_ID_MAX_LENGTH}
+                  pattern={DEVICE_ID_PATTERN}
+                  title={DEVICE_ID_HINT}
                   value={deviceId}
                   onChange={(e) => setDeviceId(e.target.value)}
                   required
@@ -353,6 +359,7 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
             </form>
             {error && <p className="form-error" style={{ marginTop: '8px' }}>{error}</p>}
           </div>
+          )}
 
           {loadError && (
             <div className="form-error" style={{ marginBottom: 12 }}>
@@ -364,9 +371,7 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
           )}
 
           {devices.length === 0 ? (
-            <div className="empty-card glass">
-              <p>Hali birorta ham ESP32 qurilmasi ro'yxatdan o'tkazilmagan.</p>
-            </div>
+            <p className="empty-msg">Hali birorta ham ESP32 qurilmasi ro'yxatdan o'tkazilmagan.</p>
           ) : (
             <div className="table-wrap glass">
               <div className="table-toolbar">
@@ -395,7 +400,7 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
                     {visibleCols.status && <th>Holat</th>}
                     {visibleCols.created_at && <th>Yaratildi</th>}
                     {visibleCols.last_seen && <th>Oxirgi ko'rilgan</th>}
-                    {visibleCols.actions && <th>Amal</th>}
+                    {isAdmin && visibleCols.actions && <th>Amal</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -421,7 +426,7 @@ export function DevicesTab({ unassignedSignals = [], refreshUnassigned = async (
                           {d.last_seen_at ? relTime(d.last_seen_at) : '—'}
                         </td>
                       )}
-                      {visibleCols.actions && (
+                      {isAdmin && visibleCols.actions && (
                         <td data-label="Amal">
                           <button className="btn btn-ghost btn-sm" onClick={() => setEditingDevice(d)} type="button">
                             Tahrirlash

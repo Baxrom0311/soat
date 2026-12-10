@@ -46,7 +46,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Point origin(10, 10);
   // Phone-shaped: the screens are laid out for a 430-wide column, and a narrow
   // window can sit beside whatever else the ward PC is used for.
-  Win32Window::Size size(480, 860);
+  // See linux/runner/my_application.cc for why this is not the phone's 480x860:
+  // the desk build puts a navigation rail beside the calls, and under about
+  // 820 wide the clinic name and the stat tiles are truncated mid-word.
+  Win32Window::Size size(1000, 700);
   if (!window.Create(kWindowTitle, origin, size)) {
     return EXIT_FAILURE;
   }

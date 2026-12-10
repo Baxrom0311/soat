@@ -3,6 +3,7 @@ import { CallsLive } from '../calls/CallsLive';
 import type { ActiveCall, CallStatus, HistoryCall } from '../../api/types';
 import type { ConnStatus } from '../../hooks/useCallsFeed';
 import { ColumnPicker, useColumnVisibility, type ColumnDef } from '../common/ColumnPicker';
+import { fmtDateTime } from '../../lib/format';
 
 interface CallsTabProps {
   activeCalls: Map<number, ActiveCall>;
@@ -23,15 +24,7 @@ const CALL_STATUS_LABEL: Record<CallStatus, string> = {
   expired: 'Javobsiz qoldi',
 };
 
-function fmtTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
+const fmtTime = fmtDateTime;
 
 type CallHistoryColKey = 'room' | 'floor' | 'status' | 'created_at' | 'acknowledged_at' | 'acknowledged_by';
 
