@@ -10,7 +10,9 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:nursecall/api/client.dart';
 import 'package:nursecall/api/models.dart';
+import 'package:nursecall/settings/settings_store.dart';
 import 'package:nursecall/update/app_identity.dart';
+import 'package:nursecall/update/update_service.dart';
 
 void main() {
   group('what the client tells the server about itself', () {
@@ -92,6 +94,209 @@ void main() {
       expect(v.updateUrl, 'https://example.test/app');
       expect(v.playListingUrl, 'https://play.example/app');
       expect(v.playMigration, isTrue);
+    });
+  });
+
+  stateMachineTests();
+}
+
+// --- The state machine -----------------------------------------------------
+
+UpdateService svc(
+  String body, {
+  int code = 200,
+  int? version = 20,
+  bool fromPlay = false,
+  Duration recheckAfter = const Duration(hours: 6),
+  int calls = 0,
+}) {
+  final api = ApiClient(
+    httpClient: MockClient((_) async => http.Response(body, code)),
+  );
+  // Bare SettingsStore, as every other test in this repo builds it: the real
+  // secure storage throws with no platform, the store swallows that, and the
+  // values live in memory for the session. That is the failure path a ward
+  // phone with locked-down storage actually takes.
+  return UpdateService(
+    api: api,
+    settings: SettingsStore(),
+    identity: AppIdentity(
+      client: version == null ? 'desktop-flutter' : 'mobile-flutter',
+      versionCode: version,
+      fromPlay: fromPlay,
+    ),
+    recheckAfter: recheckAfter,
+  );
+}
+
+const _fine = '{"min_mobile_version":1,"latest_mobile_version":20}';
+
+void stateMachineTests() {
+  group('UpdateService', () {
+    test('a current build sees nothing', () async {
+      final s = svc(_fine);
+      await s.check();
+      expect(s.status.state, UpdateState.ok);
+      expect(s.bannerVisible, isFalse);
+    });
+
+    test('an older build than the latest gets the optional banner', () async {
+      final s = svc('{"min_mobile_version":1,"latest_mobile_version":21,'
+          '"mobile_update_note":"Tuzatish"}');
+      await s.check();
+      expect(s.status.state, UpdateState.optional);
+      expect(s.status.note, 'Tuzatish');
+      expect(s.bannerVisible, isTrue);
+    });
+
+    test('an older build than the minimum is blocked', () async {
+      final s = svc('{"min_mobile_version":30,"latest_mobile_version":30}');
+      await s.check();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.blockedAtStartup, isTrue);
+    });
+
+    test('blocked outranks the play banner', () async {
+      final s = svc('{"min_mobile_version":30,"latest_mobile_version":30,'
+          '"play_migration":true,"play_listing_url":"https://play.example/a"}');
+      await s.check();
+      expect(s.status.state, UpdateState.blocked);
+    });
+
+    test('a sideload install is told to move to Play', () async {
+      final s = svc('{"min_mobile_version":1,"latest_mobile_version":20,'
+          '"play_migration":true,"play_listing_url":"https://play.example/a"}');
+      await s.check();
+      expect(s.status.state, UpdateState.moveToPlay);
+      expect(s.status.actionUrl, 'https://play.example/a');
+    });
+
+    test('a Play install is not told to move to Play', () async {
+      final s = svc('{"min_mobile_version":1,"latest_mobile_version":20,'
+          '"play_migration":true,"play_listing_url":"https://play.example/a"}',
+          fromPlay: true);
+      await s.check();
+      expect(s.status.state, UpdateState.ok);
+    });
+
+    test('no answer at cold start never blocks', () async {
+      // Offline on a ward with bad wifi must look exactly like "all fine".
+      final s = svc('', code: 500);
+      await s.check();
+      expect(s.status.state, UpdateState.ok);
+      expect(s.blockedAtStartup, isFalse);
+    });
+
+    test('malformed json is treated as all fine', () async {
+      final s = svc('<html>502 Bad Gateway</html>');
+      await s.check();
+      expect(s.status.state, UpdateState.ok);
+    });
+
+    test('a failed recheck leaves the previous state alone', () async {
+      // The answer is known to be "blocked"; a later network failure must not
+      // quietly promote the phone back to fine, nor demote a fine one.
+      var fail = false;
+      final api = ApiClient(httpClient: MockClient((_) async => fail
+          ? http.Response('', 500)
+          : http.Response('{"min_mobile_version":1,"latest_mobile_version":21}', 200)));
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+        recheckAfter: Duration.zero,
+      );
+      await s.check();
+      expect(s.status.state, UpdateState.optional);
+      fail = true;
+      await s.check(force: true);
+      expect(s.status.state, UpdateState.optional);
+    });
+
+    test('a latest version older than ours shows no banner', () async {
+      // An operator typo or a rollback must not nag every phone in every clinic.
+      final s = svc('{"min_mobile_version":1,"latest_mobile_version":15}');
+      await s.check();
+      expect(s.status.state, UpdateState.ok);
+    });
+
+    test('a minimum above the latest still offers a working button', () async {
+      final s = svc('{"min_mobile_version":30,"latest_mobile_version":25,'
+          '"mobile_update_url":"https://example.test/app"}');
+      await s.check();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.status.actionUrl, isNotEmpty);
+    });
+
+    test('a 426 mid-session blocks the state but not the screen', () async {
+      // The blocking screen must never cover a calls screen a nurse is watching.
+      final s = svc(_fine);
+      await s.check();
+      s.noteUpgradeRequired();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.blockedAtStartup, isFalse);
+    });
+
+    test('a build that does not know its own version shows nothing', () async {
+      // The desk clients: same ApiClient, no versionCode to compare.
+      final s = svc('{"min_mobile_version":99,"latest_mobile_version":99,'
+          '"play_migration":true,"play_listing_url":"https://play.example/a"}',
+          version: null);
+      await s.check();
+      expect(s.status.state, UpdateState.ok);
+      expect(s.blockedAtStartup, isFalse);
+    });
+
+    test('a dismissed banner stays dismissed for that version only', () async {
+      final s = svc('{"min_mobile_version":1,"latest_mobile_version":21}');
+      await s.check();
+      expect(s.bannerVisible, isTrue);
+      await s.dismissBanner();
+      expect(s.bannerVisible, isFalse);
+      expect(s.status.state, UpdateState.optional, reason: 'state is unchanged');
+
+      final s2 = svc('{"min_mobile_version":1,"latest_mobile_version":22}');
+      await s2.check();
+      expect(s2.bannerVisible, isTrue, reason: 'a newer release asks again');
+    });
+
+    test('a blocked state is never dismissible', () async {
+      final s = svc('{"min_mobile_version":30,"latest_mobile_version":30}');
+      await s.check();
+      await s.dismissBanner();
+      expect(s.bannerVisible, isTrue);
+    });
+
+    test('a recheck inside the window does not call the server again', () async {
+      var hits = 0;
+      final api = ApiClient(httpClient: MockClient((_) async {
+        hits++;
+        return http.Response(_fine, 200);
+      }));
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await s.check();
+      await s.check();
+      expect(hits, 1);
+    });
+
+    test('force skips the window', () async {
+      var hits = 0;
+      final api = ApiClient(httpClient: MockClient((_) async {
+        hits++;
+        return http.Response(_fine, 200);
+      }));
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await s.check();
+      await s.check(force: true);
+      expect(hits, 2);
     });
   });
 }
