@@ -133,6 +133,64 @@ Yangi serverga tiklash: Postgres o'rnatish → bazani yaratish → dumpni `gunzi
 
 ---
 
+## 4a. Ilova versiyasini boshqarish
+
+Server ikkita sonni e'lon qiladi (`GET /api/v1/meta/version`), ikkalasi ham
+`.env` dan keladi va o'zgartirilgandan keyin `nursecall-api` qayta ishga
+tushirilishi kerak:
+
+| Sozlama | Nima qiladi |
+|---|---|
+| `MOBILE_APP_LATEST_VERSION` | "Yangi versiya chiqdi" banneri. Hech kimni to'xtatmaydi. |
+| `MOBILE_APP_MIN_VERSION` | **Bloklaydi.** Bundan eski telefon chaqiruvdan boshqa hamma narsani boy beradi. |
+| `MOBILE_UPDATE_NOTE` | Banner ostidagi bir qatorlik izoh (o'zbekcha). |
+| `UPDATE_BLOCK_EXEMPT_CLINICS` | Blokdan chiqarilgan klinikalar, masalan `3,7`. |
+
+**Qiymatlar `versionCode`, `versionName` emas.** `pubspec.yaml` dagi `3.1.0+20`
+da kerakli son — **20**.
+
+### Minimalni ko'tarishdan oldin
+
+`MOBILE_APP_MIN_VERSION` ni ko'tarish — qaytarib bo'lmaydigan ish emas, lekin
+o'sha versiyadagi hamma telefonni darhol cheklaydi. Tartib:
+
+1. Avval `MOBILE_APP_LATEST_VERSION` ni ko'taring va bir necha kun kuting —
+   telefonlar o'zi yangilanib ketadi.
+2. Klinikalarga aytib qo'ying.
+3. Shundan keyin minimalni ko'taring.
+
+Bloklangan telefon ham **chaqiruvni ko'radi va qabul qila oladi** — bu ataylab
+shunday: `/api/v1/calls/active`, `/ack`, push tokenlari va `/auth/login` hech
+qachon bloklanmaydi. Blok boshqaruv ekranlarini to'xtatadi, bemorni emas.
+
+Telefon yangilana olmasa (klinika qurilma siyosati, joy yetishmasligi, juda
+eski Android), o'sha klinikani `UPDATE_BLOCK_EXEMPT_CLINICS` ga qo'shing.
+
+## 4b. Play Market'ga ko'chirish
+
+**Nega oddiy yangilanish bo'lmaydi.** Play App Signing o'z kalitini qo'yadi,
+ya'ni Play'dagi nusxa serverdan tarqatilgan APK'dan **boshqa imzoga** ega.
+Android boshqa imzoli paketni yangilanish deb qabul qilmaydi — telefon
+"App not installed" deb xato beradi va sababini aytmaydi.
+
+**Tartib (har bir telefon uchun):**
+
+1. Hamshira ilovadagi bannerni ko'radi va administratorga aytadi.
+2. Administrator eski NurseCall'ni **o'chiradi**. Shu bilan birga yo'qoladi:
+   - telefondagi kirish sessiyasi;
+   - soatga berilgan token (soat tizimdan chiqadi).
+3. Play Market'dan NurseCall o'rnatiladi.
+4. **Administrator hamshira hisobiga kiradi** — hamshira umumiy palata
+   telefonida parolni bilmaydi, uni admin qo'ygan.
+5. Soat qayta ulanadi: telefonda Profil → Palata soati bo'limidan token
+   yuboriladi (Bluetooth yoqilgan va soat yaqin bo'lishi kerak).
+
+Bannerni yoqish: `PLAY_MIGRATION_ON=true` va `PLAY_LISTING_URL=<listing>`.
+**Ikkisi ham kerak** — havolasiz banner chiqmaydi, chunki hech qayerga
+olib bormaydigan tugma eng yomon variant.
+
+Banner hech kimni bloklamaydi. Klinikalar o'z vaqtida ko'chadi.
+
 ## 5. O'z-o'zidan ishlaydigan narsalar
 
 `server/deploy/README.md` da har birining batafsili bor.

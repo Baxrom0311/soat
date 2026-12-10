@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lottie/lottie.dart';
@@ -9,6 +11,9 @@ import '../auth/change_password_screen.dart';
 import '../auth/session_store.dart';
 import '../push/push_service.dart';
 import '../settings/settings_store.dart';
+import '../update/app_identity.dart';
+import '../update/update_banner.dart';
+import '../update/update_service.dart';
 import '../theme/app_icons.dart';
 import '../theme/tokens.dart';
 import '../desktop/desktop.dart';
@@ -49,6 +54,7 @@ class CallsScreen extends StatefulWidget {
     required this.push,
     required this.api,
     required this.wear,
+    required this.update,
   });
 
   final CallsFeed feed;
@@ -61,6 +67,10 @@ class CallsScreen extends StatefulWidget {
   final ApiClient api;
 
   final WearService wear;
+
+  /// Drives the banner above the calls list. Never the blocking screen: that
+  /// is decided once, at cold start, in main.dart.
+  final UpdateService update;
 
   @override
   State<CallsScreen> createState() => _CallsScreenState();
@@ -188,6 +198,9 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
       // The alarm may have been muted from its notification, or refused while
       // the app was in the background. Tell it again what is waiting.
       if (!isDesktop) AlarmService.instance.invalidate();
+      // Cheap: the service holds its own answer for hours and only asks the
+      // server again once the window is up.
+      unawaited(widget.update.check());
       _syncAlarm();
       _refreshRing();
     } else if (state == AppLifecycleState.paused && !isDesktop) {
@@ -398,6 +411,21 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
                   text: problem,
                   onFix: _fixRing,
                   margin: EdgeInsets.zero,
+                ),
+              ],
+              // Below the ring problem on purpose: a call that cannot be heard
+              // outranks a build that is merely old.
+              if (widget.update.bannerVisible) ...[
+                const SizedBox(height: 12),
+                UpdateBanner(
+                  key: const Key('update-banner'),
+                  status: widget.update.status,
+                  onAction: () =>
+                      AppIdentity.openUrl(widget.update.status.actionUrl),
+                  onDismiss:
+                      widget.update.status.state == UpdateState.blocked
+                      ? null
+                      : () => widget.update.dismissBanner(),
                 ),
               ],
               if (!feed.reachable && !feed.isDemo) ...[

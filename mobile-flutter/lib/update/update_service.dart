@@ -58,7 +58,13 @@ class UpdateService extends ChangeNotifier {
 
   final ApiClient _api;
   final SettingsStore _settings;
-  final AppIdentity _identity;
+  AppIdentity _identity;
+
+  /// Replaced once the native side has answered who we are. The service is
+  /// built before that call returns -- it has to be, because nothing on the
+  /// path to the first frame may wait on a channel -- and until then it holds
+  /// the desk identity, which no version rule applies to.
+  set identity(AppIdentity value) => _identity = value;
 
   /// How long an answer is trusted before asking again. The question is about
   /// a release, not a call: asking on every resume would be a request per

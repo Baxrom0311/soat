@@ -12,6 +12,9 @@ import 'desktop/desktop.dart';
 import 'desktop/desktop_alarm.dart';
 import 'desktop/desktop_window.dart';
 import 'settings/settings_store.dart';
+import 'update/app_identity.dart';
+import 'update/update_screen.dart';
+import 'update/update_service.dart';
 import 'wear/wear_service.dart';
 import 'push/push_service.dart';
 import 'splash/video_splash_screen.dart';
@@ -64,6 +67,7 @@ class _NurseCallAppState extends State<NurseCallApp> {
   late final PushService _push;
   late final SettingsStore _settings;
   late final WearService _wear;
+  late final UpdateService _update;
   String? _watchToken;
   Timer? _watchRetry;
   bool _wasSignedIn = false;
@@ -80,6 +84,15 @@ class _NurseCallAppState extends State<NurseCallApp> {
 
   bool _splashDone = false;
 
+  /// Asks the native side who we are, tells the API client so every request
+  /// carries it, then asks the server what it thinks of this version.
+  Future<void> _startUpdateCheck() async {
+    final identity = await AppIdentity.detect();
+    _api.setIdentity(identity);
+    _update.identity = identity;
+    await _update.check();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -92,6 +105,19 @@ class _NurseCallAppState extends State<NurseCallApp> {
     _settings.load();
     _push = PushService(_api);
     _wear = WearService();
+    _update = UpdateService(
+      api: _api,
+      settings: _settings,
+      identity: AppIdentity.unknown,
+    )..addListener(_onSession);
+    // The 426 the server answers to an outdated build, routed into the update
+    // state from the one place every response passes through.
+    _api.onUpgradeRequired = _update.noteUpgradeRequired;
+    // Not awaited. Nothing on the path to the first frame may wait on the
+    // network -- on Linux the window is only mapped once Flutter paints, and
+    // on any platform a slow answer here would be a slow launch for a nurse
+    // who needs the calls list.
+    unawaited(_startUpdateCheck());
     _feed = CallsFeed(
       _api,
       onUnauthorized: _sessions.signOut,
@@ -211,6 +237,15 @@ class _NurseCallAppState extends State<NurseCallApp> {
             )
           : !_sessions.restored
           ? const _Splash()
+          // Only when the server said so on this cold start. A 426 that
+          // arrives later sets the same state but not this flag, so a nurse
+          // already watching a waiting call keeps watching it and gets a
+          // warning line on the calls screen instead of losing it.
+          : _update.blockedAtStartup
+          ? UpdateScreen(
+              status: _update.status,
+              onAction: () => AppIdentity.openUrl(_update.status.actionUrl),
+            )
           : _sessions.isSignedIn
           ? CallsScreen(
               feed: _feed,
@@ -219,6 +254,7 @@ class _NurseCallAppState extends State<NurseCallApp> {
               push: _push,
               api: _api,
               wear: _wear,
+              update: _update,
             )
           : WelcomeScreen(sessions: _sessions),
     );
