@@ -1,11 +1,12 @@
 """FastAPI dependencies: DB session, current-user extraction, role guards."""
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core import billing
+from app.core.config import MOBILE_APP_MIN_VERSION, UPDATE_BLOCK_EXEMPT_CLINICS
 from app.core.security import decode_token
 from app.database import SessionLocal
 from app.enums import StaffRole
@@ -127,18 +128,64 @@ def get_clinic_user_ungated(
     return user
 
 
+MOBILE_CLIENT_ID = "mobile-flutter"
+
+
+def enforce_min_app_version(request: Request, clinic_id: int) -> None:
+    """Refuse a phone build older than the server will support.
+
+    Deliberately narrow. It fires only for a client that names itself
+    MOBILE_CLIENT_ID and states a version we can read as an integer; anything
+    else -- the watch, the Win7 desktop, the Flutter desk builds, and every
+    phone build older than the one that started sending these headers -- is
+    left alone. A header we cannot parse is treated as absent rather than as
+    an offence: the alternative is 500s, or blocking a client over a typo.
+
+    Where this is CALLED from matters more than what it does. It hangs off
+    get_clinic_user, never get_clinic_user_ungated, so the alerting path --
+    listing active calls, acknowledging one, registering the push token -- is
+    exempt for the same reason it is exempt from the billing gate: a patient
+    pressing a button and nobody coming must never be the consequence of an
+    administrative state. Login and meta/version are exempt too, by having no
+    clinic dependency at all; a nurse who cannot sign in cannot be told why,
+    and a client that cannot read meta/version cannot learn what to do.
+    """
+    if request.headers.get("X-Client") != MOBILE_CLIENT_ID:
+        return
+    raw = request.headers.get("X-App-Version")
+    if raw is None:
+        return
+    try:
+        version = int(raw)
+    except ValueError:
+        return
+    if version >= MOBILE_APP_MIN_VERSION:
+        return
+    # The escape hatch for a handset that genuinely cannot take the update.
+    # Server-side on purpose, so a nurse cannot wave it away from the phone.
+    if clinic_id in UPDATE_BLOCK_EXEMPT_CLINICS:
+        return
+    raise HTTPException(status_code=426, detail="update_required")
+
+
 def get_clinic_user(
-    user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> CurrentUser:
     """Clinic member WITH the billing gate -- the default for clinic-scoped routes.
 
     Blocked == manually suspended OR payment overdue past the grace window. Returns the
     same 402 + detail as before so the dashboard's existing suspended-screen handling
     still fires.
+
+    Also where the app-version gate lives; see enforce_min_app_version for why here
+    and not in the ungated variant.
     """
     clinic = _resolve_clinic(user, db)
     if billing.is_blocked(clinic):
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail="subscription_suspended")
+    enforce_min_app_version(request, clinic.id)
     return user
 
 
