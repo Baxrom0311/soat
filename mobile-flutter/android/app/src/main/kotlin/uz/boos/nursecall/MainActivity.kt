@@ -115,6 +115,62 @@ class MainActivity : FlutterActivity() {
                         )
                         result.success(true)
                     }
+                    // Who this build is and where it came from, for the update
+                    // check. Read from the package manager rather than baked in
+                    // at build time, so it cannot drift from what is installed.
+                    "appInfo" -> {
+                        val info = packageManager.getPackageInfo(packageName, 0)
+                        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            info.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION")
+                            info.versionCode.toLong()
+                        }
+                        result.success(
+                            mapOf(
+                                "versionCode" to code.toInt(),
+                                "versionName" to (info.versionName ?: ""),
+                            )
+                        )
+                    }
+                    // Play's own in-app update API only works for a Play install,
+                    // and a Play-distributed app may not install an APK of its own
+                    // from anywhere else. So the update button has to lead to two
+                    // different places, and this is how it knows which.
+                    "installSource" -> {
+                        val installer = try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                packageManager.getInstallSourceInfo(packageName).installingPackageName
+                            } else {
+                                @Suppress("DEPRECATION")
+                                packageManager.getInstallerPackageName(packageName)
+                            }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        result.success(if (installer == "com.android.vending") "play" else "other")
+                    }
+                    // Opening a page, never installing anything: a Play-distributed
+                    // app that side-loads its own update is removed from the store.
+                    "openUrl" -> {
+                        val url = call.argument<String>("url").orEmpty()
+                        if (url.isEmpty()) {
+                            result.success(false)
+                        } else {
+                            try {
+                                startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                                result.success(true)
+                            } catch (_: Exception) {
+                                // No browser, or a URL nothing handles. The caller
+                                // shows its own message; crashing here would take
+                                // down the screen that was trying to help.
+                                result.success(false)
+                            }
+                        }
+                    }
                     "openFullScreenSettings" -> {
                         // Its own settings screen exists only from Android 14; on
                         // anything older the permission cannot be withheld, so the
