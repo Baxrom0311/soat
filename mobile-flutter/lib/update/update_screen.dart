@@ -10,10 +10,25 @@ import 'update_service.dart';
 /// exists under is that it must not be possible for this screen to cover a
 /// patient's waiting call.
 class UpdateScreen extends StatelessWidget {
-  const UpdateScreen({super.key, required this.status, required this.onAction});
+  const UpdateScreen({
+    super.key,
+    required this.status,
+    required this.onAction,
+    this.onShowCalls,
+  });
 
   final UpdateStatus status;
   final VoidCallback onAction;
+
+  /// Goes to the calls list anyway.
+  ///
+  /// Not a loophole. The server keeps the alerting path open to a refused
+  /// build deliberately -- listing active calls and acknowledging one are the
+  /// two things it will still serve -- so a screen with no way past it would
+  /// take away the one capability that was carefully preserved, and turn a
+  /// ward phone into a brick while patients are pressing buttons. Everything
+  /// else stays refused by the server, which is where the force belongs.
+  final VoidCallback? onShowCalls;
 
   @override
   Widget build(BuildContext context) {
@@ -41,8 +56,9 @@ class UpdateScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'Server bu versiya bilan ishlashni to‘xtatdi. Chaqiruvlarni '
-                  'ko‘rish uchun ilovani yangilang.',
+                  'Server bu versiya bilan ishlashni to‘xtatdi. Chaqiruvlar '
+                  'hali ham keladi, lekin qolgan hamma narsa uchun ilovani '
+                  'yangilash kerak.',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 14.5, height: 1.45, color: p.text2),
                 ),
@@ -81,6 +97,16 @@ class UpdateScreen extends StatelessWidget {
                     textAlign: TextAlign.center,
                     style: TextStyle(fontSize: 13.5, height: 1.45, color: p.text2),
                   ),
+                if (onShowCalls != null) ...[
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: onShowCalls,
+                    child: Text(
+                      'Chaqiruvlarni ko‘rish',
+                      style: TextStyle(fontSize: 14.5, color: p.text2),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

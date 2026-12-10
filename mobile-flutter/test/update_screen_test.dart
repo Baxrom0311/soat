@@ -35,6 +35,25 @@ void main() {
       expect(pressed, 1);
     });
 
+    testWidgets('always offers a way back to the waiting calls', (tester) async {
+      // The server keeps /calls/active and /ack open to a refused build on
+      // purpose, and RUNBOOK promises an operator exactly that. A screen that
+      // replaces the calls list with no way past it makes that promise false
+      // and turns a ward phone into a brick while patients are pressing
+      // buttons. The update is forced; seeing the calls is not negotiable.
+      var toCalls = 0;
+      await tester.pumpWidget(wrap(UpdateScreen(
+        status: const UpdateStatus(
+          UpdateState.blocked,
+          actionUrl: 'https://example.test/app',
+        ),
+        onAction: () {},
+        onShowCalls: () => toCalls++,
+      )));
+      await tester.tap(find.textContaining('Chaqiruvlarni ko'));
+      expect(toCalls, 1);
+    });
+
     testWidgets('still tells the nurse who to call when there is no link', (tester) async {
       // A misconfigured server can block a build without giving anywhere to
       // go. The screen must not become a dead end: failure sign #3.

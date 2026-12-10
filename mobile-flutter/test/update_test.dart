@@ -5,6 +5,8 @@
 // "all fine", never "you are blocked". A nurse locked out of the calls screen
 // by a flaky ward wifi is a worse outcome than a nurse running a stale build.
 
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -120,7 +122,10 @@ UpdateService svc(
             probeStatus == 426 ? '{"detail":"update_required"}' : '[]',
             probeStatus,
           )),
-  );
+  )
+    // A signed-in nurse: the confirmation probe is authenticated, and without
+    // a session there is nothing to confirm against.
+    ..setToken('t');
   // Bare SettingsStore, as every other test in this repo builds it: the real
   // secure storage throws with no platform, the store swallows that, and the
   // values live in memory for the session. That is the failure path a ward
@@ -265,7 +270,7 @@ void stateMachineTests() {
         httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
             ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
             : http.Response('[]', 200)),
-      );
+      )..setToken('t');
       final s = UpdateService(
         api: api,
         settings: SettingsStore(),
@@ -283,7 +288,7 @@ void stateMachineTests() {
         httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
             ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
             : http.Response('{"detail":"update_required"}', 426)),
-      );
+      )..setToken('t');
       final s = UpdateService(
         api: api,
         settings: SettingsStore(),
@@ -301,7 +306,7 @@ void stateMachineTests() {
         httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
             ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
             : http.Response('', 503)),
-      );
+      )..setToken('t');
       final s = UpdateService(
         api: api,
         settings: SettingsStore(),
@@ -310,6 +315,104 @@ void stateMachineTests() {
       await s.check();
       expect(s.status.state, UpdateState.optional);
       expect(s.blockedAtStartup, isFalse);
+    });
+
+    test('wired the way main.dart wires it, a refused build still blocks at startup', () async {
+      // The whole class of bug this catches: the tests built the service one
+      // way and production built it another. main.dart points
+      // ApiClient.onUpgradeRequired at noteUpgradeRequired, so the probe's own
+      // 426 fires that callback mid-check -- and the startup flag was being
+      // read after that, by which time it had been flipped.
+      final api = ApiClient(
+        httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
+            ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
+            : http.Response('{"detail":"update_required"}', 426)),
+      )..setToken('t');
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      api.onUpgradeRequired = s.noteUpgradeRequired;
+      await s.check();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.blockedAtStartup, isTrue);
+    });
+
+    test('a block discovered after an offline launch does not seize the screen', () async {
+      // Offline at launch, wifi back four hours later, nurse unlocks the phone
+      // mid-shift. The check now succeeds and says blocked -- but the startup
+      // window closed on the first attempt, so the calls list stays up and she
+      // gets the warning line instead.
+      var offline = true;
+      final api = ApiClient(
+        httpClient: MockClient((req) async {
+          if (offline) throw const SocketException('no route');
+          return req.url.path.contains('/meta/version')
+              ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
+              : http.Response('{"detail":"update_required"}', 426);
+        }),
+      )..setToken('t');
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+        recheckAfter: Duration.zero,
+      );
+      api.onUpgradeRequired = s.noteUpgradeRequired;
+      await s.check();
+      expect(s.status.state, UpdateState.ok, reason: 'offline says nothing');
+      offline = false;
+      await s.check();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.blockedAtStartup, isFalse,
+          reason: 'the startup window closed on the first attempt');
+    });
+
+    test('without a session there is nothing to confirm against, so no block', () async {
+      // The probe is authenticated. Before the stored session is restored, and
+      // on a fresh install at the login screen, it can only 401 -- which must
+      // never be read as "this build is fine" OR as "this build is blocked".
+      final api = ApiClient(
+        httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
+            ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
+            : http.Response('{"detail":"Missing bearer token"}', 401)),
+      );
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await s.check();
+      expect(s.blockedAtStartup, isFalse);
+      // And it must ask again once there is a session, rather than going quiet
+      // for six hours on an answer it could not reach.
+      expect(s.needsRecheck, isTrue);
+    });
+
+    test('the Play banner and the release banner remember their own dismissals', () async {
+      // RUNBOOK says bump LATEST first, then turn on the Play migration later.
+      // A phone that waved away release 21 must still be told about Play.
+      final settings = SettingsStore();
+      final optional = UpdateService(
+        api: ApiClient(httpClient: MockClient((_) async =>
+            http.Response('{"min_mobile_version":1,"latest_mobile_version":21}', 200))),
+        settings: settings,
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await optional.check();
+      await optional.dismissBanner();
+
+      final play = UpdateService(
+        api: ApiClient(httpClient: MockClient((_) async => http.Response(
+            '{"min_mobile_version":1,"latest_mobile_version":21,"play_migration":true,'
+            '"play_listing_url":"https://play.example/a"}', 200))),
+        settings: settings,
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await play.check();
+      expect(play.status.state, UpdateState.moveToPlay);
+      expect(play.bannerVisible, isTrue, reason: 'a different banner, a different dismissal');
     });
 
     test('a dismissed banner stays dismissed for that version only', () async {

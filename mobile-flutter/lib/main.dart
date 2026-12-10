@@ -86,10 +86,23 @@ class _NurseCallAppState extends State<NurseCallApp> {
 
   /// Asks the native side who we are, tells the API client so every request
   /// carries it, then asks the server what it thinks of this version.
+  /// Lets the nurse past the blocking screen to the calls list. The server
+  /// still refuses this build everything except the alerting path, so what
+  /// she reaches is a working calls list and a warning line -- see
+  /// UpdateScreen.onShowCalls.
+  bool _blockDismissed = false;
+
+  /// The session restore, held so the update check can wait for it.
+  Future<void>? _restoring;
+
   Future<void> _startUpdateCheck() async {
     final identity = await AppIdentity.detect();
     _api.setIdentity(identity);
     _update.identity = identity;
+    // The confirmation probe needs the stored session; asking before it is
+    // restored can only produce a 401, and then nothing would ask again for
+    // six hours.
+    await _restoring;
     await _update.check();
   }
 
@@ -113,11 +126,7 @@ class _NurseCallAppState extends State<NurseCallApp> {
     // The 426 the server answers to an outdated build, routed into the update
     // state from the one place every response passes through.
     _api.onUpgradeRequired = _update.noteUpgradeRequired;
-    // Not awaited. Nothing on the path to the first frame may wait on the
-    // network -- on Linux the window is only mapped once Flutter paints, and
-    // on any platform a slow answer here would be a slow launch for a nurse
-    // who needs the calls list.
-    unawaited(_startUpdateCheck());
+
     _feed = CallsFeed(
       _api,
       onUnauthorized: _sessions.signOut,
@@ -146,11 +155,18 @@ class _NurseCallAppState extends State<NurseCallApp> {
     // rings, so it is told at once rather than at its next poll.
     _push.onForegroundCall = _feed.refresh;
     _sessions.addListener(_onSession);
-    _sessions.restore().then((_) {
-      if (_sessions.isSignedIn && !_feed.isRunning) {
-        _feed.start(token: _sessions.session?.accessToken);
-      }
-    });
+    _restoring = _sessions.restore()
+      ..then((_) {
+        if (_sessions.isSignedIn && !_feed.isRunning) {
+          _feed.start(token: _sessions.session?.accessToken);
+        }
+      });
+    // After _restoring is assigned, because the check waits on it. Not
+    // awaited: nothing on the path to the first frame may wait on the network
+    // -- on Linux the window is only mapped once Flutter paints, and on any
+    // platform a slow answer here would be a slow launch for a nurse who
+    // needs the calls list.
+    unawaited(_startUpdateCheck());
   }
 
   @override
@@ -199,6 +215,12 @@ class _NurseCallAppState extends State<NurseCallApp> {
     if (_wasSignedIn && !signedIn) {
       navigatorKey.currentState?.popUntil((route) => route.isFirst);
     }
+    // A fresh sign-in is the first moment the version check can be confirmed:
+    // the confirmation probe is authenticated, so before this it could only
+    // answer 401 and left the question open.
+    if (!_wasSignedIn && signedIn && _update.needsRecheck) {
+      unawaited(_update.check(force: true));
+    }
     _wasSignedIn = signedIn;
     if (mounted) setState(() {});
   }
@@ -241,10 +263,13 @@ class _NurseCallAppState extends State<NurseCallApp> {
           // arrives later sets the same state but not this flag, so a nurse
           // already watching a waiting call keeps watching it and gets a
           // warning line on the calls screen instead of losing it.
-          : _update.blockedAtStartup
+          : _update.blockedAtStartup && !_blockDismissed
           ? UpdateScreen(
               status: _update.status,
               onAction: () => AppIdentity.openUrl(_update.status.actionUrl),
+              onShowCalls: _sessions.isSignedIn
+                  ? () => setState(() => _blockDismissed = true)
+                  : null,
             )
           : _sessions.isSignedIn
           ? CallsScreen(
