@@ -108,10 +108,18 @@ UpdateService svc(
   int? version = 20,
   bool fromPlay = false,
   Duration recheckAfter = const Duration(hours: 6),
-  int calls = 0,
+  int probeStatus = 426,
 }) {
+  // meta/version answers `body`; any other route is the confirmation probe,
+  // and a server that has raised its minimum refuses it with 426. Tests that
+  // need the opposite -- an exempted clinic -- pass probeStatus: 200.
   final api = ApiClient(
-    httpClient: MockClient((_) async => http.Response(body, code)),
+    httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
+        ? http.Response(body, code)
+        : http.Response(
+            probeStatus == 426 ? '{"detail":"update_required"}' : '[]',
+            probeStatus,
+          )),
   );
   // Bare SettingsStore, as every other test in this repo builds it: the real
   // secure storage throws with no platform, the store swallows that, and the
@@ -244,6 +252,63 @@ void stateMachineTests() {
           version: null);
       await s.check();
       expect(s.status.state, UpdateState.ok);
+      expect(s.blockedAtStartup, isFalse);
+    });
+
+    test('a clinic the server exempts is not blocked, whatever meta says', () async {
+      // The escape hatch, found broken on the stand. meta/version is
+      // anonymous, so an exempted clinic is still told the raised minimum --
+      // and the app would brick exactly the handset the exemption exists to
+      // keep working. The server is the authority: if it still serves us, we
+      // are not blocked.
+      final api = ApiClient(
+        httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
+            ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
+            : http.Response('[]', 200)),
+      );
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await s.check();
+      // Not blocked. Still offered the update, which is right: the clinic is
+      // exempt from being stopped, not from being told.
+      expect(s.status.state, UpdateState.optional);
+      expect(s.blockedAtStartup, isFalse);
+    });
+
+    test('a build the server actually refuses is blocked', () async {
+      final api = ApiClient(
+        httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
+            ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
+            : http.Response('{"detail":"update_required"}', 426)),
+      );
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await s.check();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.blockedAtStartup, isTrue);
+    });
+
+    test('an unreachable server never confirms a block', () async {
+      // meta answered from a cache or a captive portal, the probe cannot
+      // reach anything. Uncertainty resolves to ok, as everywhere else.
+      final api = ApiClient(
+        httpClient: MockClient((req) async => req.url.path.contains('/meta/version')
+            ? http.Response('{"min_mobile_version":99,"latest_mobile_version":99}', 200)
+            : http.Response('', 503)),
+      );
+      final s = UpdateService(
+        api: api,
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      await s.check();
+      expect(s.status.state, UpdateState.optional);
       expect(s.blockedAtStartup, isFalse);
     });
 

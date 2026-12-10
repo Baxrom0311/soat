@@ -137,7 +137,7 @@ class UpdateService extends ChangeNotifier {
 
     _latest = info.latestMobileVersion;
     final UpdateStatus next;
-    if (mine < info.minMobileVersion) {
+    if (mine < info.minMobileVersion && await _serverRefusesUs()) {
       next = UpdateStatus(
         UpdateState.blocked,
         note: info.updateNote,
@@ -165,6 +165,31 @@ class UpdateService extends ChangeNotifier {
       next = UpdateStatus.none;
     }
     _settle(next, firstAnswer: !_everChecked);
+  }
+
+  /// Asks the server whether it actually refuses this build, instead of
+  /// trusting the minimum from meta/version.
+  ///
+  /// meta/version is anonymous: it reports one minimum to everybody, including
+  /// a clinic the operator has exempted precisely because its handsets cannot
+  /// take the update. Blocking on that number alone bricks exactly the phone
+  /// the exemption exists to keep working -- found on the stand, where an
+  /// exempted clinic still locked itself out.
+  ///
+  /// So the server is the authority. A gated route that answers 426 means we
+  /// are genuinely refused; one that answers anything else -- served because
+  /// we are exempt, or unreachable, or a session that has expired -- means we
+  /// do not block. Uncertainty resolves to "keep working", as it does
+  /// everywhere else here.
+  Future<bool> _serverRefusesUs() async {
+    try {
+      await _api.history(limit: 1);
+      return false;
+    } on ApiException catch (e) {
+      return e.status == 426;
+    } catch (_) {
+      return false;
+    }
   }
 
   void _settle(UpdateStatus next, {required bool firstAnswer}) {
