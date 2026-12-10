@@ -14,11 +14,19 @@ class SettingsStore extends ChangeNotifier {
 
   static const _themeKey = 'nursecall.theme';
   static const _pushKey = 'nursecall.push';
+  static const _dismissedUpdateKey = 'nursecall.update.dismissed';
+  // Its own key. The two banners are dismissed against different numbers -- a
+  // release for one, this phone's own version for the other -- and sharing a
+  // counter meant waving away a release could silently suppress the Play
+  // migration notice on exactly the side-loaded phones it was written for.
+  static const _dismissedPlayKey = 'nursecall.update.play_dismissed';
 
   final FlutterSecureStorage _storage;
 
   ThemeMode _themeMode = ThemeMode.system;
   bool _pushEnabled = true;
+  int _dismissedUpdateVersion = 0;
+  int _dismissedPlayVersion = 0;
   bool _loaded = false;
 
   ThemeMode get themeMode => _themeMode;
@@ -27,6 +35,16 @@ class SettingsStore extends ChangeNotifier {
   /// off unregisters the push token rather than merely hiding alerts, so the
   /// server stops sending to a phone nobody is carrying.
   bool get pushEnabled => _pushEnabled;
+
+  /// The release the nurse has already waved away, so the optional banner
+  /// does not reappear on every launch. Stored as the version number rather
+  /// than a flag: the next release has a higher number and asks again by
+  /// itself, with no reset to remember.
+  int get dismissedUpdateVersion => _dismissedUpdateVersion;
+
+  /// The version this phone was running when the Play migration banner was
+  /// waved away.
+  int get dismissedPlayVersion => _dismissedPlayVersion;
 
   bool get loaded => _loaded;
 
@@ -39,6 +57,10 @@ class SettingsStore extends ChangeNotifier {
         _ => ThemeMode.system,
       };
       _pushEnabled = (await _storage.read(key: _pushKey)) != 'off';
+      _dismissedUpdateVersion =
+          int.tryParse(await _storage.read(key: _dismissedUpdateKey) ?? '') ?? 0;
+      _dismissedPlayVersion =
+          int.tryParse(await _storage.read(key: _dismissedPlayKey) ?? '') ?? 0;
     } catch (_) {
       // Unreadable storage means defaults, not a crash on launch. The defaults
       // are the safe ones: follow the system, and ring.
@@ -60,6 +82,27 @@ class SettingsStore extends ChangeNotifier {
           ThemeMode.system => 'system',
         },
       );
+    } catch (_) {}
+  }
+
+  /// Held in memory first, written after, like every other setting here: on a
+  /// handset whose storage refuses writes the nurse still gets the banner she
+  /// dismissed to stay dismissed for this session.
+  Future<void> setDismissedUpdateVersion(int version) async {
+    if (version == _dismissedUpdateVersion) return;
+    _dismissedUpdateVersion = version;
+    notifyListeners();
+    try {
+      await _storage.write(key: _dismissedUpdateKey, value: '$version');
+    } catch (_) {}
+  }
+
+  Future<void> setDismissedPlayVersion(int version) async {
+    if (version == _dismissedPlayVersion) return;
+    _dismissedPlayVersion = version;
+    notifyListeners();
+    try {
+      await _storage.write(key: _dismissedPlayKey, value: '$version');
     } catch (_) {}
   }
 

@@ -187,3 +187,47 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # (e.g. a breaking API change) — GET /api/v1/meta/version tells clients to self-block.
 MOBILE_APP_MIN_VERSION = int(os.getenv("MOBILE_APP_MIN_VERSION", "1"))
 WATCH_APP_MIN_VERSION = int(os.getenv("WATCH_APP_MIN_VERSION", "1"))
+
+# The newest build that exists, as opposed to the oldest one still allowed. The
+# minimum blocks; this one only offers. Defaults to the minimum so that a server
+# which has never been told about a release never nags anybody about one.
+MOBILE_APP_LATEST_VERSION = int(
+    os.getenv("MOBILE_APP_LATEST_VERSION", str(MOBILE_APP_MIN_VERSION))
+)
+# One line shown under the update prompt: what this release fixes, in Uzbek.
+MOBILE_UPDATE_NOTE = os.getenv("MOBILE_UPDATE_NOTE", "")
+MOBILE_UPDATE_URL = os.getenv("MOBILE_UPDATE_URL", "https://nurcecall.boos.uz/download/app")
+
+# Play App Signing gives the store copy a different signature from the APK we
+# hand out, so a phone cannot update from one to the other -- it has to uninstall
+# first. These two turn on the banner that says so. PLAY_LISTING_URL stays empty
+# until the listing is actually live: a button leading nowhere is worse than no
+# button, and the endpoint below refuses to advertise the migration without it.
+PLAY_LISTING_URL = os.getenv("PLAY_LISTING_URL", "")
+PLAY_MIGRATION_ON = os.getenv("PLAY_MIGRATION_ON", "").strip().lower() in {"1", "true", "yes"}
+
+
+def parse_int_set(raw: str) -> frozenset[int]:
+    """"3, , x,7" -> {3, 7}. Rubbish is dropped, never raised.
+
+    This parses a value typed by hand into a .env file. Raising here would take
+    the whole API down at import time over a stray comma, which is a far worse
+    outcome than ignoring the one entry nobody can read.
+    """
+    out = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.add(int(part))
+        except ValueError:
+            continue
+    return frozenset(out)
+
+
+# Clinics that are never refused for running an outdated build. The escape hatch
+# for a handset that genuinely cannot take the update -- a device policy that
+# forbids installing from outside the store, no storage, an Android too old. It
+# lives on the server so a nurse cannot wave the block away herself.
+UPDATE_BLOCK_EXEMPT_CLINICS = parse_int_set(os.getenv("UPDATE_BLOCK_EXEMPT_CLINICS", ""))

@@ -145,13 +145,47 @@ class BillingNotice {
   );
 }
 
+/// What the server says about this app's version.
+///
+/// Every field but the first defaults to "nothing to say", because a client can
+/// be newer than the server it is talking to -- a clinic on a freshly installed
+/// build against a backend that has not been redeployed yet. A missing field
+/// must read as silence, never as a demand.
 class VersionInfo {
-  const VersionInfo({required this.minMobileVersion});
+  const VersionInfo({
+    required this.minMobileVersion,
+    this.latestMobileVersion = 0,
+    this.updateNote = '',
+    this.updateUrl = '',
+    this.playListingUrl = '',
+    this.playMigration = false,
+  });
 
+  /// Below this, the build is refused. The server enforces it too.
   final int minMobileVersion;
 
-  factory VersionInfo.fromJson(Map<String, dynamic> j) =>
-      VersionInfo(minMobileVersion: j['min_mobile_version'] as int? ?? 1);
+  /// The newest build that exists. Zero means the server did not say, which is
+  /// deliberately lower than any real version, so nothing is ever offered.
+  final int latestMobileVersion;
+
+  /// One line on what the release fixes, shown under the prompt.
+  final String updateNote;
+
+  final String updateUrl;
+  final String playListingUrl;
+
+  /// The store copy is live and side-loaded installs should move to it. Never
+  /// true without a listing URL -- the server refuses to say so.
+  final bool playMigration;
+
+  factory VersionInfo.fromJson(Map<String, dynamic> j) => VersionInfo(
+    minMobileVersion: j['min_mobile_version'] as int? ?? 1,
+    latestMobileVersion: j['latest_mobile_version'] as int? ?? 0,
+    updateNote: j['mobile_update_note'] as String? ?? '',
+    updateUrl: j['mobile_update_url'] as String? ?? '',
+    playListingUrl: j['play_listing_url'] as String? ?? '',
+    playMigration: j['play_migration'] as bool? ?? false,
+  );
 }
 
 /// Raised for any non-2xx response. [status] is kept so callers can tell the

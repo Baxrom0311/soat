@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 
+import '../update/app_identity.dart';
 import 'models.dart';
 
 /// Fixed at build time rather than configurable in the app. The app is
@@ -35,12 +36,32 @@ class ApiClient {
   /// Called by the session store on login, restore and logout (with null).
   void setToken(String? token) => _token = token;
 
+  AppIdentity _identity = AppIdentity.unknown;
+
+  /// Set once at startup, after the native side has been asked who we are.
+  /// Until then every request goes out as the desk identity, which the server
+  /// never gates -- the safe way round for the handful of calls that may
+  /// happen first.
+  void setIdentity(AppIdentity identity) => _identity = identity;
+
+  /// Called when the server answers 426: this build is older than the minimum
+  /// it will serve. Set by the update service; the exception is still thrown
+  /// to the caller either way.
+  void Function()? onUpgradeRequired;
+
   Uri _uri(String path) => Uri.parse('$baseUrl$path');
 
   Map<String, String> _headers({bool auth = true, bool json = false}) => {
     if (json) 'Content-Type': 'application/json',
     'Accept': 'application/json',
     if (auth && _token != null) 'Authorization': 'Bearer $_token',
+    // Who is asking, so the server can refuse a phone build it no longer
+    // serves. The desk builds send no version, and the server only gates a
+    // client that names itself the phone AND states a version it can read --
+    // see enforce_min_app_version in app/core/deps.py.
+    'X-Client': _identity.client,
+    if (_identity.versionCode != null)
+      'X-App-Version': '${_identity.versionCode}',
   };
 
   /// Maps the backend's `{"detail": "..."}` error shape onto [ApiException].
@@ -57,6 +78,11 @@ class ApiClient {
       if (ok) rethrow;
     }
     if (ok) return body;
+    // 426 is the server saying this build is too old for anything but the
+    // alerting path. Announced here because it is the single place every
+    // response passes through, and still thrown, so no caller treats the
+    // error body as data.
+    if (r.statusCode == 426) onUpgradeRequired?.call();
     throw ApiException(r.statusCode, errorDetail(body, r.statusCode));
   }
 
@@ -72,6 +98,7 @@ class ApiClient {
   /// unchanged, because some routes already answer in Uzbek.
   static const Map<String, String> _detailUz = {
     'Invalid email or password': 'Email yoki parol noto‘g‘ri',
+    'update_required': 'Ilovaning yangi versiyasi kerak',
     'Current password is incorrect': 'Joriy parol noto‘g‘ri',
     'Invalid or expired token': 'Sessiya tugadi — qaytadan kiring',
     'Missing bearer token': 'Sessiya tugadi — qaytadan kiring',
