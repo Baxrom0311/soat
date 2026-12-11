@@ -12,7 +12,8 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.core.config import DATABASE_URL
-from app.core.security import hash_password
+from app.core.errors import Invalid
+from app.core.security import hash_password, validate_new_password
 from app.enums import StaffRole
 from app.models import Staff
 
@@ -28,6 +29,11 @@ def main() -> None:
     parser.add_argument("--database-url", default=None, help="override DATABASE_URL from .env")
     args = parser.parse_args()
 
+    try:
+        validate_new_password(args.password)
+    except Invalid as exc:
+        raise SystemExit(exc.detail) from None
+
     engine = create_engine(args.database_url or DATABASE_URL, future=True)
     with Session(engine) as db:
         existing = db.scalar(select(Staff).where(Staff.email == args.email))
@@ -42,6 +48,10 @@ def main() -> None:
                 )
             existing.password_hash = hash_password(args.password)
             existing.name = args.name
+            # A reset is usually run BECAUSE the old password leaked. Bumping the
+            # session version is what actually ends every token issued under it --
+            # without this they stayed valid for the rest of their 90 days.
+            existing.session_version = (existing.session_version or 0) + 1
             db.commit()
             print(f"Password reset for superadmin {args.email}")
             return

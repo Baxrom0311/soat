@@ -41,6 +41,11 @@ JWT_ALGORITHM = "HS256"
 # it needs refresh tokens, so that renewal stops being a login the nurse has to perform.
 JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", str(90 * 24 * 60)))
 
+# The public host the dashboard is served from (e.g. "nurcecall.boos.uz"), used only to
+# name this origin's own wss:// endpoint in the dashboard's Content-Security-Policy. Empty
+# means "use the Host header of the request", which is right whenever nginx forwards it.
+PUBLIC_HOST = os.getenv("PUBLIC_HOST", "")
+
 # A device counts as online if its last heartbeat/call arrived within this window.
 DEVICE_ONLINE_WINDOW_SECONDS = int(os.getenv("DEVICE_ONLINE_WINDOW_SECONDS", "180"))
 
@@ -81,6 +86,18 @@ CONTACT_REQUEST_RATE_LIMIT_WINDOW_SECONDS = int(
 # with backoff), so no firmware change is needed to make this safe to enable.
 CALL_INGEST_RATE_LIMIT_MAX = int(os.getenv("CALL_INGEST_RATE_LIMIT_MAX", "60"))
 CALL_INGEST_RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("CALL_INGEST_RATE_LIMIT_WINDOW_SECONDS", "10"))
+
+# Login brute-force ceilings, on top of the per-(ip, email) window in auth_service. That
+# key alone was bypassable both ways: one address trying many emails was never limited
+# (and every attempt costs a ~650ms bcrypt on the production box, so it was also a cheap
+# way to starve the call path of CPU), and many addresses trying one email each got their
+# own budget. The per-address cap counts every attempt and runs before the hash; the
+# per-account cap counts FAILED attempts only, so a nurse signing in correctly is never
+# what locks her own account.
+LOGIN_IP_RATE_LIMIT_MAX = int(os.getenv("LOGIN_IP_RATE_LIMIT_MAX", "30"))
+LOGIN_IP_RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("LOGIN_IP_RATE_LIMIT_WINDOW_SECONDS", "60"))
+LOGIN_ACCOUNT_MAX_FAILURES = int(os.getenv("LOGIN_ACCOUNT_MAX_FAILURES", "10"))
+LOGIN_ACCOUNT_WINDOW_SECONDS = int(os.getenv("LOGIN_ACCOUNT_WINDOW_SECONDS", "600"))
 
 # Clinics past their paid-through date keep working for this many days before
 # access is actually blocked (billing.is_blocked) -- an abrupt cutoff the instant
@@ -129,6 +146,14 @@ VENDOR_PHONE = os.getenv("VENDOR_PHONE", "+998935580311")
 LATENCY_P95_BUDGET_MS = int(os.getenv("LATENCY_P95_BUDGET_MS", "2000"))
 
 RENOTIFY_AFTER_SECONDS = int(os.getenv("RENOTIFY_AFTER_SECONDS", "60"))
+# A press that lands on a room whose call is already open is normally the same press
+# again: EV1527 buttons retransmit, two receivers hear one button, patients mash it. Those
+# stay silent. But once the open call has gone this long without an alert, a new press is
+# a patient asking again -- and it must reach a nurse, not be folded away. Without this a
+# room whose call nobody acknowledged was deaf until the call expired twelve hours later.
+# Measured from the call's last alert (first alert, repeat press or re-notify), so a held
+# button produces one alert per window rather than one per RF frame.
+REPEAT_PRESS_REALERT_AFTER_SECONDS = int(os.getenv("REPEAT_PRESS_REALERT_AFTER_SECONDS", "60"))
 # After this many minutes the repeat slows down. A phone that has buzzed fifteen times
 # will not be answered by the sixteenth, and an alert that never relents is one people
 # learn to silence -- which costs more than the repeat gains.
@@ -162,3 +187,47 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 # (e.g. a breaking API change) — GET /api/v1/meta/version tells clients to self-block.
 MOBILE_APP_MIN_VERSION = int(os.getenv("MOBILE_APP_MIN_VERSION", "1"))
 WATCH_APP_MIN_VERSION = int(os.getenv("WATCH_APP_MIN_VERSION", "1"))
+
+# The newest build that exists, as opposed to the oldest one still allowed. The
+# minimum blocks; this one only offers. Defaults to the minimum so that a server
+# which has never been told about a release never nags anybody about one.
+MOBILE_APP_LATEST_VERSION = int(
+    os.getenv("MOBILE_APP_LATEST_VERSION", str(MOBILE_APP_MIN_VERSION))
+)
+# One line shown under the update prompt: what this release fixes, in Uzbek.
+MOBILE_UPDATE_NOTE = os.getenv("MOBILE_UPDATE_NOTE", "")
+MOBILE_UPDATE_URL = os.getenv("MOBILE_UPDATE_URL", "https://nurcecall.boos.uz/download/app")
+
+# Play App Signing gives the store copy a different signature from the APK we
+# hand out, so a phone cannot update from one to the other -- it has to uninstall
+# first. These two turn on the banner that says so. PLAY_LISTING_URL stays empty
+# until the listing is actually live: a button leading nowhere is worse than no
+# button, and the endpoint below refuses to advertise the migration without it.
+PLAY_LISTING_URL = os.getenv("PLAY_LISTING_URL", "")
+PLAY_MIGRATION_ON = os.getenv("PLAY_MIGRATION_ON", "").strip().lower() in {"1", "true", "yes"}
+
+
+def parse_int_set(raw: str) -> frozenset[int]:
+    """"3, , x,7" -> {3, 7}. Rubbish is dropped, never raised.
+
+    This parses a value typed by hand into a .env file. Raising here would take
+    the whole API down at import time over a stray comma, which is a far worse
+    outcome than ignoring the one entry nobody can read.
+    """
+    out = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.add(int(part))
+        except ValueError:
+            continue
+    return frozenset(out)
+
+
+# Clinics that are never refused for running an outdated build. The escape hatch
+# for a handset that genuinely cannot take the update -- a device policy that
+# forbids installing from outside the store, no storage, an Android too old. It
+# lives on the server so a nurse cannot wave the block away herself.
+UPDATE_BLOCK_EXEMPT_CLINICS = parse_int_set(os.getenv("UPDATE_BLOCK_EXEMPT_CLINICS", ""))

@@ -53,6 +53,18 @@ class _NurseCallAppState extends State<NurseCallApp> {
   late final WearService _wear;
   String? _watchToken;
   Timer? _watchRetry;
+  bool _wasSignedIn = false;
+
+  /// What the watch should hold for the current session; null for the demo
+  /// and for nobody. See [watchTokenFor].
+  String? get _tokenForWatch {
+    final session = _sessions.session;
+    return watchTokenFor(
+      accessToken: session?.accessToken,
+      isGuest: session?.isGuest ?? false,
+    );
+  }
+
   bool _splashDone = false;
 
   @override
@@ -74,16 +86,26 @@ class _NurseCallAppState extends State<NurseCallApp> {
       onSnapshot: _push.reconcile,
     );
     _sessions.beforeSignOut = () async {
+      // Read before anything is cleared: only a real session was ever handed
+      // to the watch, so only a real session is taken back from it. Leaving
+      // the demo must not sign out a watch a nurse is wearing.
+      final watchHadSession = _tokenForWatch != null && !isDesktop;
       _watchToken = null;
       _feed.reset();
-      await Future.wait([_push.unregister(), _wear.signOutWatch()]);
+      await Future.wait([
+        _push.unregister(),
+        if (watchHadSession) _wear.signOutWatch(),
+      ]);
     };
     _watchRetry = Timer.periodic(const Duration(minutes: 1), (_) {
       if (isDesktop) return;
-      final token = _sessions.session?.accessToken;
+      final token = _tokenForWatch;
       if (token != null && !_wear.state.tokenSent) _wear.sendToken(token);
     });
     _push.onCallTapped = (_) => _feed.refresh();
+    // The alert posted while the app is open is silent; the feed is what
+    // rings, so it is told at once rather than at its next poll.
+    _push.onForegroundCall = _feed.refresh;
     _sessions.addListener(_onSession);
     _sessions.restore().then((_) {
       if (_sessions.isSignedIn && !_feed.isRunning) {
@@ -111,18 +133,33 @@ class _NurseCallAppState extends State<NurseCallApp> {
   /// slow network never delays the screen the nurse is waiting for.
   void _onSession() {
     final token = _sessions.session?.accessToken;
-    if (token != _watchToken) {
-      _watchToken = token;
-      if (token != null && !isDesktop) _wear.sendToken(token);
+    final isGuest = _sessions.session?.isGuest ?? false;
+    final forWatch = _tokenForWatch;
+    if (forWatch != _watchToken) {
+      _watchToken = forWatch;
+      if (forWatch != null && !isDesktop) _wear.sendToken(forWatch);
     }
     if (token != null && !_feed.isRunning) {
       _feed.start(token: token);
     }
     // No push on Windows: the desk build hears calls over the live socket and
-    // rings itself, so there is no Firebase token to register.
+    // rings itself, so there is no Firebase token to register. None for the
+    // demo either: there is no account to register a phone under.
     _push.setWanted(
-      !isDesktop && token != null && _settings.loaded && _settings.pushEnabled,
+      !isDesktop &&
+          token != null &&
+          !isGuest &&
+          _settings.loaded &&
+          _settings.pushEnabled,
     );
+    // A session that ends -- signed out, or rejected by the server -- must
+    // not leave the history or the clinic settings sitting on top of the
+    // welcome screen, still showing the last nurse's data.
+    final signedIn = _sessions.isSignedIn;
+    if (_wasSignedIn && !signedIn) {
+      navigatorKey.currentState?.popUntil((route) => route.isFirst);
+    }
+    _wasSignedIn = signedIn;
     if (mounted) setState(() {});
   }
 

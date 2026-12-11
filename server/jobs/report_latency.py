@@ -28,6 +28,7 @@ from app.core.config import (  # noqa: E402
 )
 from app.core.security import create_access_token  # noqa: E402
 from app.database import SessionLocal  # noqa: E402
+from app.enums import StaffRole  # noqa: E402
 from app.models import Staff  # noqa: E402
 
 logger = logging.getLogger("jobs.report_latency")
@@ -92,8 +93,10 @@ def send(message: str, *, urgent: bool) -> bool:
             timeout=HTTP_TIMEOUT_SECONDS,
         )
         return resp.status_code < 400
-    except requests.RequestException:
-        logger.exception("ntfy yuborilmadi")
+    except requests.RequestException as exc:
+        # The class name only: the exception text carries the topic URL, which is
+        # effectively a password.
+        logger.error("ntfy yuborilmadi: %s", type(exc).__name__)
         return False
 
 
@@ -111,8 +114,14 @@ def mint_token() -> str | None:
     """
     db = SessionLocal()
     try:
-        # clinic_id IS NULL is what makes an account platform-level.
-        admin = db.query(Staff).filter(Staff.clinic_id.is_(None)).first()
+        # clinic_id IS NULL is what makes an account platform-level. Ordered, so the
+        # same account is picked on every run rather than whichever row comes back first.
+        admin = (
+            db.query(Staff)
+            .filter(Staff.clinic_id.is_(None), Staff.role == StaffRole.SUPERADMIN)
+            .order_by(Staff.id)
+            .first()
+        )
         if admin is None:
             return None
         return create_access_token(
@@ -121,6 +130,10 @@ def mint_token() -> str | None:
             role=admin.role.value,
             email=admin.email,
             name=admin.name,
+            # Without this the token claims version 0, and the API rejects it as revoked
+            # from the first time the superadmin changes their password -- after which
+            # this job failed with a 401 every single day.
+            session_version=admin.session_version,
         )
     finally:
         db.close()

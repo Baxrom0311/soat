@@ -1,2 +1,4 @@
 .pio/
 .vscode/
+# Haqiqiy parol/kalitlar: faqat lokal. Namuna: src/config.h.example
+src/config.h

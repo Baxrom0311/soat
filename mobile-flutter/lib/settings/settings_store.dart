@@ -88,6 +88,8 @@ class NotificationState {
     required this.channelImportance,
     required this.dndActive,
     required this.canBypassDnd,
+    this.alarmVolume = -1,
+    this.backgroundRestricted = false,
   });
 
   final bool appEnabled;
@@ -99,6 +101,16 @@ class NotificationState {
 
   final bool dndActive;
   final bool canBypassDnd;
+
+  /// The alarm stream's volume, which is the stream a call plays on. -1 when
+  /// the system was not asked. Zero is the quietest way to miss a call: every
+  /// other setting reads as fine and nothing can be heard.
+  final int alarmVolume;
+
+  /// The user (or the handset maker's battery manager, where it reports it)
+  /// has restricted this app in the background. Android then holds back the
+  /// push that is supposed to wake it.
+  final bool backgroundRestricted;
 
   static const unknown = NotificationState(
     appEnabled: true,
@@ -112,7 +124,9 @@ class NotificationState {
   bool get willAlert =>
       appEnabled &&
       (!channelExists || channelImportance >= 4) &&
-      (!dndActive || canBypassDnd);
+      (!dndActive || canBypassDnd) &&
+      alarmVolume != 0 &&
+      !backgroundRestricted;
 
   /// The single most important thing wrong, in the order it silences a call.
   String? get problem {
@@ -126,6 +140,12 @@ class NotificationState {
     if (dndActive && !canBypassDnd) {
       return '“Bezovta qilmang” yoqilgan — chaqiruv ovozi eshitilmaydi';
     }
+    if (alarmVolume == 0) {
+      return 'Signal (budilnik) ovozi nolga tushirilgan — chaqiruv eshitilmaydi';
+    }
+    if (backgroundRestricted) {
+      return 'Batareya cheklovi yoqilgan — ilova yopiq bo‘lsa chaqiruv kelmaydi';
+    }
     return null;
   }
 
@@ -136,5 +156,29 @@ class NotificationState {
         channelImportance: m['channelImportance'] as int? ?? -1,
         dndActive: m['dndActive'] as bool? ?? false,
         canBypassDnd: m['canBypassDnd'] as bool? ?? true,
+        alarmVolume: m['alarmVolume'] as int? ?? -1,
+        backgroundRestricted: m['backgroundRestricted'] as bool? ?? false,
       );
+}
+
+/// Why this phone will not ring for a call while the app is closed, or null
+/// when nothing known stands in the way.
+///
+/// One answer for the calls screen and the profile, so the two cannot
+/// disagree -- the profile used to say "all is well" from the system settings
+/// alone, on a phone the server had never been able to register.
+String? ringProblem({
+  required bool pushEnabled,
+  required bool registrationFailed,
+  required NotificationState notif,
+}) {
+  // Switched off by the nurse herself. That is a choice, said plainly next to
+  // the switch; a red warning is for a phone that is meant to ring and will
+  // not.
+  if (!pushEnabled) return null;
+  if (notif.problem case final problem?) return problem;
+  if (registrationFailed) {
+    return 'Bu telefon serverda ro‘yxatdan o‘tmadi — ilova yopiq bo‘lsa chaqiruv kelmaydi';
+  }
+  return null;
 }

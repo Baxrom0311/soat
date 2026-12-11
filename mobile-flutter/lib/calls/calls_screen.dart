@@ -20,6 +20,19 @@ import 'history_screen.dart';
 import 'calls_feed.dart';
 import 'shift_stats.dart';
 
+/// The floor the list is filtered to, or null when the filter no longer makes
+/// sense for the calls that are waiting.
+///
+/// The filter pills are only drawn while calls wait on more than one floor.
+/// A choice that outlived its pills used to stay in force with nothing on
+/// screen to undo it: the list read "no active calls" while the alarm rang
+/// for a call on another floor, and there was no card to answer it with.
+int? liveFloorFilter(int? selected, Iterable<Call> calls) {
+  if (selected == null) return null;
+  final floors = {for (final c in calls) c.floor};
+  return floors.length > 1 && floors.contains(selected) ? selected : null;
+}
+
 /// The nurse's screen, transcribed from the approved design.
 ///
 /// On a phone or tablet, laid out inside a 430px-wide column as the design
@@ -67,10 +80,49 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.feed.addListener(_onFeed);
+    widget.push.addListener(_onPush);
     if (!widget.feed.isRunning) {
       widget.feed.start(token: widget.sessions.session?.accessToken);
     }
     _syncAlarm();
+    _refreshRing();
+  }
+
+  /// What Android says it will do with an alert, re-read whenever the nurse
+  /// comes back -- very possibly from the settings screen this page sent her
+  /// to.
+  NotificationState _notif = NotificationState.unknown;
+
+  Future<void> _refreshRing() async {
+    if (isDesktop) return;
+    final state = await widget.push.notificationState();
+    if (mounted) setState(() => _notif = state);
+  }
+
+  void _onPush() {
+    if (mounted) setState(() {});
+  }
+
+  /// Why this phone will stay quiet for a call once the app is closed. Shown
+  /// above the calls, not only in the profile: the nurse who most needs to
+  /// read it is the one who has no reason to open the profile.
+  String? get _ringProblem {
+    if (isDesktop || widget.feed.isDemo) return null;
+    if (widget.sessions.session?.isGuest ?? true) return null;
+    if (!widget.settings.loaded) return null;
+    return ringProblem(
+      pushEnabled: widget.settings.pushEnabled,
+      registrationFailed: widget.push.registrationFailed,
+      notif: _notif,
+    );
+  }
+
+  void _fixRing() {
+    if (_notif.problem != null) {
+      widget.push.openFixFor(_notif);
+    } else {
+      widget.push.register();
+    }
   }
 
   @override
@@ -78,6 +130,7 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
     AlarmService.instance.stopAlarm();
     WidgetsBinding.instance.removeObserver(this);
     widget.feed.removeListener(_onFeed);
+    widget.push.removeListener(_onPush);
     widget.feed.stop();
     super.dispose();
   }
@@ -91,8 +144,11 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
     final ids = ringingIds(calls, _silenced, DateTime.now());
     AlarmService.instance.sync(ids, calls: calls);
     // In the background the feed runs only to learn when to stop ringing: once
-    // nothing rings, it stops too, and the push path takes over again.
-    if (_backgrounded && ids.isEmpty && widget.feed.isRunning) {
+    // nothing rings -- answered, or an alarm Android refused to start -- it
+    // stops too, and the push path takes over again.
+    if (_backgrounded &&
+        !AlarmService.instance.isPlaying &&
+        widget.feed.isRunning) {
       widget.feed.stop();
     }
   }
@@ -109,7 +165,9 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
   void _onFeed() {
     if (mounted) {
       _syncAlarm();
-      setState(() {});
+      setState(() {
+        _floorFilter = liveFloorFilter(_floorFilter, widget.feed.calls);
+      });
     }
   }
 
@@ -121,11 +179,17 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
     // buys nothing, because the push path is what wakes a backgrounded app.
     if (state == AppLifecycleState.resumed) {
       _backgrounded = false;
-      widget.feed.start(token: widget.sessions.session?.accessToken);
+      // Started only if it was actually stopped -- see CallsFeed.resume.
+      widget.feed.resume(token: widget.sessions.session?.accessToken);
       // Renew while we are here. Ninety-day tokens expire quietly otherwise, and
-      // the first a nurse would know of it is the login screen mid-shift.
+      // the first a nurse would know of it is the login screen mid-shift. The
+      // store itself declines to do it more than twice a day.
       widget.sessions.renew();
+      // The alarm may have been muted from its notification, or refused while
+      // the app was in the background. Tell it again what is waiting.
+      if (!isDesktop) AlarmService.instance.invalidate();
       _syncAlarm();
+      _refreshRing();
     } else if (state == AppLifecycleState.paused && !isDesktop) {
       // Not on the desk build: there is no push to take over, so a minimised
       // window has to keep listening or the ward PC goes deaf.
@@ -133,14 +197,23 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
       // Leaving the app used to silence a waiting call. Now the alarm keeps
       // ringing (it is a foreground service), and the feed keeps running while
       // it does, so another nurse answering the call still stops it here.
-      if (!AlarmService.instance.isPlaying) widget.feed.stop();
+      if (!AlarmService.instance.isPlaying) {
+        widget.feed.stop();
+      } else {
+        // Believed to be ringing; ask. An alarm silenced from its own
+        // notification leaves nothing for a background feed to stop.
+        AlarmService.instance.confirmPlaying().then((playing) {
+          if (mounted && _backgrounded && !playing) widget.feed.stop();
+        });
+      }
     }
   }
 
   List<Call> get _visible {
     final all = widget.feed.calls;
-    if (_floorFilter == null) return all;
-    return all.where((c) => c.floor == _floorFilter).toList(growable: false);
+    final floor = liveFloorFilter(_floorFilter, all);
+    if (floor == null) return all;
+    return all.where((c) => c.floor == floor).toList(growable: false);
   }
 
   Future<void> _ack(Call call) async {
@@ -261,7 +334,10 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
               if (session?.isGuest == true || feed.isDemo) ...[
                 const SizedBox(height: 10),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
                   decoration: BoxDecoration(
                     color: p.accent.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(10),
@@ -269,12 +345,20 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
                   ),
                   child: Row(
                     children: [
-                      Icon(Icons.play_circle_outline_rounded, size: 18, color: p.accent),
+                      Icon(
+                        Icons.play_circle_outline_rounded,
+                        size: 18,
+                        color: p.accent,
+                      ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
                           'Demo Rejim: Bemor chaqiruvlari simulyatsiyasi',
-                          style: TextStyle(fontSize: 12, color: p.accent, fontWeight: FontWeight.w600),
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: p.accent,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                       TextButton.icon(
@@ -283,14 +367,20 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
                           feed.addSimulatedCall();
                         },
                         style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
                           minimumSize: Size.zero,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         ),
                         icon: const Icon(Icons.add_alert_rounded, size: 14),
                         label: const Text(
                           '+ Chaqiruv',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                     ],
@@ -300,6 +390,15 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
               if (shouldRing(feed.calls, _silenced, DateTime.now())) ...[
                 const SizedBox(height: 10),
                 _SilenceBar(onSilence: _silence),
+              ],
+              if (_ringProblem case final problem?) ...[
+                const SizedBox(height: 12),
+                _Warning(
+                  key: const Key('ring-problem'),
+                  text: problem,
+                  onFix: _fixRing,
+                  margin: EdgeInsets.zero,
+                ),
               ],
               if (!feed.reachable && !feed.isDemo) ...[
                 const SizedBox(height: 12),
@@ -331,7 +430,7 @@ class _CallsScreenState extends State<CallsScreen> with WidgetsBindingObserver {
                 const SizedBox(height: 12),
                 _FloorFilter(
                   floors: floors,
-                  selected: _floorFilter,
+                  selected: liveFloorFilter(_floorFilter, feed.calls),
                   counts: {
                     for (final f in floors)
                       f: feed.calls.where((c) => c.floor == f).length,
@@ -447,9 +546,16 @@ class _Header extends StatelessWidget {
                   // the top of the screen needs to be sure of.
                   _Dot(),
                   const SizedBox(width: 5),
-                  Text(
-                    'Navbatchilik rejimi',
-                    style: TextStyle(fontSize: 11, color: p.text3),
+                  // Flexible, or the label runs past the nurse's name chip and
+                  // paints an overflow stripe through itself once the phone's
+                  // font size is turned up.
+                  Flexible(
+                    child: Text(
+                      'Navbatchilik rejimi',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: p.text3),
+                    ),
                   ),
                 ],
               ),
@@ -473,7 +579,10 @@ class _Header extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: p.accent.withValues(alpha: 0.16),
                   shape: BoxShape.circle,
-                  border: Border.all(color: p.accent.withValues(alpha: 0.40), width: 1.5),
+                  border: Border.all(
+                    color: p.accent.withValues(alpha: 0.40),
+                    width: 1.5,
+                  ),
                 ),
                 child: Icon(Icons.person_rounded, size: 16, color: p.accent),
               ),
@@ -637,8 +746,14 @@ class _FloorFilter extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
+    // The row is as tall as the type it holds. A fixed 30 was the pill's
+    // height at the default font size and nothing else: turn the phone's font
+    // up and the label no longer fitted, so the filter row carried an
+    // overflow stripe across the top of the call list. 16 + 14 is the same 30
+    // at scale 1.0, so nothing moves for the nurses who never change it.
+    final height = MediaQuery.textScalerOf(context).scale(16) + 14;
     return SizedBox(
-      height: 30,
+      height: height,
       child: ListView(
         scrollDirection: Axis.horizontal,
         children: [
@@ -852,10 +967,7 @@ class _Empty extends StatelessWidget {
             Text(
               'Yangi chaqiruv kelsa shu yerda chiqadi',
               textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 13.5,
-                color: p.text3,
-              ),
+              style: TextStyle(fontSize: 13.5, color: p.text3),
             ),
           ],
         ),
@@ -1158,6 +1270,11 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
     final p = Palette.of(context);
     final session = widget.session;
     final clinicDisplay = widget.clinicName ?? _clinicName;
+    final ringing = ringProblem(
+      pushEnabled: widget.settings.pushEnabled,
+      registrationFailed: widget.push.registrationFailed,
+      notif: _notif,
+    );
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
@@ -1168,9 +1285,7 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
             borderRadius: const BorderRadius.vertical(
               bottom: Radius.circular(30),
             ),
-            border: Border(
-              bottom: BorderSide(color: p.border, width: 1.5),
-            ),
+            border: Border(bottom: BorderSide(color: p.border, width: 1.5)),
             boxShadow: [
               BoxShadow(
                 color: Colors.black.withValues(alpha: 0.16),
@@ -1185,161 +1300,137 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                    // Gender-neutral medical badge (Clean silhouette & clinical cross)
-                    Container(
-                      width: 76,
-                      height: 76,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            p.accent.withValues(alpha: 0.22),
-                            p.accent.withValues(alpha: 0.08),
-                          ],
-                        ),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: p.accent.withValues(alpha: 0.45),
-                          width: 1.8,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: const Color(0xFF00E5FF).withValues(alpha: 0.16),
-                            blurRadius: 16,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
+                // Gender-neutral medical badge (Clean silhouette & clinical cross)
+                Container(
+                  width: 76,
+                  height: 76,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        p.accent.withValues(alpha: 0.22),
+                        p.accent.withValues(alpha: 0.08),
+                      ],
+                    ),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(
+                      color: p.accent.withValues(alpha: 0.45),
+                      width: 1.8,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF00E5FF).withValues(alpha: 0.16),
+                        blurRadius: 16,
+                        offset: const Offset(0, 4),
                       ),
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Icon(
-                            Icons.person_rounded,
-                            size: 46,
+                    ],
+                  ),
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Icon(Icons.person_rounded, size: 46, color: p.accent),
+                      Positioned(
+                        right: 6,
+                        bottom: 6,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: p.card,
+                            shape: BoxShape.circle,
+                            border: Border.all(color: p.accent, width: 1.5),
+                          ),
+                          child: Icon(
+                            Icons.medical_services_rounded,
+                            size: 12,
                             color: p.accent,
                           ),
-                          Positioned(
-                            right: 6,
-                            bottom: 6,
-                            child: Container(
-                              padding: const EdgeInsets.all(3),
-                              decoration: BoxDecoration(
-                                color: p.card,
-                                shape: BoxShape.circle,
-                                border: Border.all(color: p.accent, width: 1.5),
-                              ),
-                              child: Icon(
-                                Icons.medical_services_rounded,
-                                size: 12,
-                                color: p.accent,
-                              ),
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 16),
-
-                    // Staff metadata
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            session?.name.isNotEmpty == true
-                                ? session!.name
-                                : 'Hamshira',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 19,
-                              fontWeight: FontWeight.w800,
-                              color: p.text1,
-                              letterSpacing: -0.3,
-                              height: 1.2,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.accent.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: p.accent.withValues(alpha: 0.30),
-                              ),
-                            ),
-                            child: Text(
-                              switch (session?.role) {
-                                'nurse' => 'Hamshira (Navbatchi)',
-                                'admin' => 'Klinika administratori',
-                                _ => 'Tibbiy xodim',
-                              },
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: p.accent,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.local_hospital_outlined,
-                                size: 14,
-                                color: p.text3,
-                              ),
-                              const SizedBox(width: 6),
-                              Expanded(
-                                child: Text(
-                                  clinicDisplay?.isNotEmpty == true
-                                      ? clinicDisplay!
-                                      : (session?.clinicId != null
-                                          ? 'Klinika #${session!.clinicId}'
-                                          : 'NurseCall Tizimi'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: p.text2,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 4),
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.badge_outlined,
-                                size: 14,
-                                color: p.text3,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                'Xodim ID: #${(session?.name.hashCode ?? 1024).abs() % 9000 + 1000}',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontFamily: T.mono,
-                                  color: p.text3,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
+                const SizedBox(width: 16),
+
+                // Staff metadata
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        session?.name.isNotEmpty == true
+                            ? session!.name
+                            : 'Hamshira',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w800,
+                          color: p.text1,
+                          letterSpacing: -0.3,
+                          height: 1.2,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: p.accent.withValues(alpha: 0.30),
+                          ),
+                        ),
+                        child: Text(
+                          switch (session?.role) {
+                            'nurse' => 'Hamshira (Navbatchi)',
+                            'admin' => 'Klinika administratori',
+                            _ => 'Tibbiy xodim',
+                          },
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.accent,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Icon(
+                            Icons.local_hospital_outlined,
+                            size: 14,
+                            color: p.text3,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              clinicDisplay?.isNotEmpty == true
+                                  ? clinicDisplay!
+                                  : (session?.clinicId != null
+                                        ? 'Klinika #${session!.clinicId}'
+                                        : 'NurseCall Tizimi'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: p.text2,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
+          ),
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 20, 16, 0),
           child: _StatsStrip(stats: widget.stats),
@@ -1349,207 +1440,220 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-        if (isDesktop)
-          _Section(
-            title: 'Signal',
-            children: [
-              _Row(
-                icon: Icons.computer,
-                tint: p.accentOk,
-                label: 'Bu kompyuter chaqiruvda signal beradi',
-                sub: 'Oyna kichraytirilgan bo‘lsa ham — faqat dasturni yopmang',
-              ),
-              _Row(
-                icon: Icons.volume_up,
-                label: 'Signal ovozini sinash',
-                sub: 'Eshitilmasa, kompyuter ovozi va karnayni tekshiring',
-                onTap: () => desktopAlarm?.test(),
-              ),
-            ],
-          )
-        else
-        _Section(
-          title: 'Bildirishnomalar',
-          children: [
-            _SwitchRow(
-              icon: Icons.notifications_active,
-              label: 'Bu telefonga chaqiruv kelsin',
-              sub: widget.settings.pushEnabled
-                  ? 'Chaqiruv kelganda bu telefon ogohlantiradi'
-                  : 'O‘chirilgan — bu telefonga chaqiruv kelmaydi',
-              value: widget.settings.pushEnabled,
-              onChanged: (v) async {
-                await widget.settings.setPushEnabled(v);
-                if (v) {
-                  await widget.push.register();
-                } else {
-                  await widget.push.unregister();
-                }
-                if (mounted) setState(() {});
-              },
-            ),
-            // Only meaningful while this handset is meant to ring. With the
-            // switch off, "the system settings are fine" would be a true
-            // sentence that reads as a false reassurance -- nothing is coming
-            // through either way, and the reason is the switch above.
-            if (widget.settings.pushEnabled) ...[
-              if (_notif.problem case final problem?)
-                _Warning(text: problem, onFix: widget.push.openSystemSettings)
-              else
-                _Row(
-                  icon: Icons.verified,
-                  tint: p.accentOk,
-                  label: 'Tizim sozlamalari joyida',
-                  sub: 'Chaqiruv jim rejimda ham eshitiladi',
-                ),
-              _Row(
-                icon: Icons.tune,
-                label: 'Chaqiruv ovozi',
-                sub: 'Android sozlamalarida tanlang — signal ham shu ovozda chaladi',
-                onTap: widget.push.openSystemSettings,
-              ),
-            ],
-          ],
-        ),
-        const SizedBox(height: 16),
-        _Section(
-          title: 'Smena',
-          children: [
-            _Row(
-              icon: Icons.history,
-              label: 'Chaqiruvlar tarixi',
-              sub: 'Kim javob bergan, qancha kutilgan',
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => HistoryScreen(api: widget.api),
-                ),
-              ),
-            ),
-          ],
-        ),
-        // Admin-only. A nurse never sees this section; the routes behind it are
-        // admin-only on the server too, so hiding it is a courtesy rather than
-        // the enforcement.
-        if (session?.isAdmin == true) ...[
-          const SizedBox(height: 16),
-          _Section(
-            title: 'Klinika',
-            children: [
-              _Row(
-                icon: Icons.admin_panel_settings,
-                label: 'Klinika sozlamalari',
-                sub: 'Qabul qilgichlar, tugmalar, xonalar, hamshiralar',
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => AdminScreen(api: widget.api),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
-        // A PC at the nurses' station has no watch to pair with.
-        if (!isDesktop) ...[
-        const SizedBox(height: 16),
-        _Section(
-          title: 'Palata soati',
-          children: [
-            if (!_watch.connected)
-              _Row(
-                icon: Icons.watch_off,
-                label: 'Soat ulanmagan',
-                sub:
-                    'Bluetooth yoqilgan va soat yaqinda bo‘lsa shu yerda chiqadi',
-              )
-            else ...[
-              _Row(
-                icon: Icons.watch,
-                tint: p.accentOk,
-                label: _watch.names.join(', '),
-                // Says what was actually done, not what is assumed. A watch can
-                // be connected over Bluetooth and still be signed in as the
-                // nurse who went home.
-                sub: _watch.tokenSent
-                    ? 'Hisobingiz soatga yuborilgan'
-                    : 'Hisob hali yuborilmagan',
-              ),
-              _Row(
-                icon: _sendingToWatch ? Icons.sync : Icons.ios_share,
-                label: 'Hisobni soatga yuborish',
-                sub: 'Soatda email va parol terish shart emas',
-                onTap: _sendingToWatch ? null : _sendToWatch,
-              ),
-            ],
-          ],
-        ),
-        ],
-        const SizedBox(height: 16),
-        _Section(
-          title: 'Hisob',
-          children: [
-            _Row(
-              icon: Icons.password,
-              label: 'Parolni o‘zgartirish',
-              sub: 'Hisobingizni admin ochgan — parolni o‘zingizniki qiling',
-              onTap: () async {
-                final changed = await Navigator.of(context).push<bool>(
-                  MaterialPageRoute(
-                    builder: (_) => ChangePasswordScreen(api: widget.api),
-                  ),
-                );
-                // context.mounted, not State.mounted: the snack bar is shown
-                // through this context after an await, and it is the context
-                // that has to still be in the tree.
-                if (changed == true && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Parol o‘zgartirildi. Qayta kiring.'),
+              if (isDesktop)
+                _Section(
+                  title: 'Signal',
+                  children: [
+                    _Row(
+                      icon: Icons.computer,
+                      tint: p.accentOk,
+                      label: 'Bu kompyuter chaqiruvda signal beradi',
+                      sub:
+                          'Oyna kichraytirilgan bo‘lsa ham — faqat dasturni yopmang',
                     ),
-                  );
-                  widget.onSignOut();
-                }
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        _Section(
-          title: 'Mavzu',
-          children: [
-            _ThemePicker(
-              mode: widget.settings.themeMode,
-              onSelect: (m) async {
-                await widget.settings.setThemeMode(m);
-                if (mounted) setState(() {});
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 22),
-        SizedBox(
-          height: 52,
-          child: OutlinedButton.icon(
-            onPressed: widget.onSignOut,
-            icon: const Icon(Icons.logout, size: 19),
-            label: const Text(
-              'Chiqish',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-            ),
-            style: OutlinedButton.styleFrom(
-              foregroundColor: p.dangerInk,
-              side: BorderSide(color: p.dangerInk.withValues(alpha: 0.5)),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+                    _Row(
+                      icon: Icons.volume_up,
+                      label: 'Signal ovozini sinash',
+                      sub:
+                          'Eshitilmasa, kompyuter ovozi va karnayni tekshiring',
+                      onTap: () => desktopAlarm?.test(),
+                    ),
+                  ],
+                )
+              else
+                _Section(
+                  title: 'Bildirishnomalar',
+                  children: [
+                    _SwitchRow(
+                      icon: Icons.notifications_active,
+                      label: 'Bu telefonga chaqiruv kelsin',
+                      sub: !widget.settings.pushEnabled
+                          ? 'O‘chirilgan — bu telefonga chaqiruv kelmaydi'
+                          : ringing == null
+                          ? 'Chaqiruv kelganda bu telefon ogohlantiradi'
+                          // Never the reassuring line while the warning below is up.
+                          : 'Yoqilgan, lekin hozir ishlamaydi — quyidagi ogohlantirishga qarang',
+                      value: widget.settings.pushEnabled,
+                      onChanged: (v) async {
+                        await widget.settings.setPushEnabled(v);
+                        if (v) {
+                          await widget.push.register();
+                        } else {
+                          await widget.push.unregister();
+                        }
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                    // Only meaningful while this handset is meant to ring. With the
+                    // switch off, "the system settings are fine" would be a true
+                    // sentence that reads as a false reassurance -- nothing is coming
+                    // through either way, and the reason is the switch above.
+                    if (widget.settings.pushEnabled) ...[
+                      if (ringing != null)
+                        _Warning(
+                          text: ringing,
+                          onFix: () => _notif.problem != null
+                              ? widget.push.openFixFor(_notif)
+                              : widget.push.register(),
+                        )
+                      // Claimed only when the system was actually asked and said so.
+                      else if (!identical(_notif, NotificationState.unknown))
+                        _Row(
+                          icon: Icons.verified,
+                          tint: p.accentOk,
+                          label: 'Tizim sozlamalari joyida',
+                          sub: 'Chaqiruv jim rejimda ham eshitiladi',
+                        ),
+                      _Row(
+                        icon: Icons.tune,
+                        label: 'Chaqiruv ovozi',
+                        sub:
+                            'Android sozlamalarida tanlang — signal ham shu ovozda chaladi',
+                        onTap: widget.push.openSystemSettings,
+                      ),
+                    ],
+                  ],
+                ),
+              const SizedBox(height: 16),
+              _Section(
+                title: 'Smena',
+                children: [
+                  _Row(
+                    icon: Icons.history,
+                    label: 'Chaqiruvlar tarixi',
+                    sub: 'Kim javob bergan, qancha kutilgan',
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => HistoryScreen(api: widget.api),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        Text(
-          'Chiqsangiz bu telefon chaqiruv bildirishnomalarini olmay qoladi.',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 11.5, color: p.text3),
-        ),
+              // Admin-only. A nurse never sees this section; the routes behind it are
+              // admin-only on the server too, so hiding it is a courtesy rather than
+              // the enforcement.
+              if (session?.isAdmin == true) ...[
+                const SizedBox(height: 16),
+                _Section(
+                  title: 'Klinika',
+                  children: [
+                    _Row(
+                      icon: Icons.admin_panel_settings,
+                      label: 'Klinika sozlamalari',
+                      sub: 'Qabul qilgichlar, tugmalar, xonalar, hamshiralar',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => AdminScreen(api: widget.api),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              // A PC at the nurses' station has no watch to pair with.
+              if (!isDesktop) ...[
+                const SizedBox(height: 16),
+                _Section(
+                  title: 'Palata soati',
+                  children: [
+                    if (!_watch.connected)
+                      _Row(
+                        icon: Icons.watch_off,
+                        label: 'Soat ulanmagan',
+                        sub:
+                            'Bluetooth yoqilgan va soat yaqinda bo‘lsa shu yerda chiqadi',
+                      )
+                    else ...[
+                      _Row(
+                        icon: Icons.watch,
+                        tint: p.accentOk,
+                        label: _watch.names.join(', '),
+                        // Says what was actually done, not what is assumed. A watch can
+                        // be connected over Bluetooth and still be signed in as the
+                        // nurse who went home.
+                        sub: _watch.tokenSent
+                            ? 'Hisobingiz soatga yuborilgan'
+                            : 'Hisob hali yuborilmagan',
+                      ),
+                      _Row(
+                        icon: _sendingToWatch ? Icons.sync : Icons.ios_share,
+                        label: 'Hisobni soatga yuborish',
+                        sub: 'Soatda email va parol terish shart emas',
+                        onTap: _sendingToWatch ? null : _sendToWatch,
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+              const SizedBox(height: 16),
+              _Section(
+                title: 'Hisob',
+                children: [
+                  _Row(
+                    icon: Icons.password,
+                    label: 'Parolni o‘zgartirish',
+                    sub:
+                        'Hisobingizni admin ochgan — parolni o‘zingizniki qiling',
+                    onTap: () async {
+                      final changed = await Navigator.of(context).push<bool>(
+                        MaterialPageRoute(
+                          builder: (_) => ChangePasswordScreen(api: widget.api),
+                        ),
+                      );
+                      // context.mounted, not State.mounted: the snack bar is shown
+                      // through this context after an await, and it is the context
+                      // that has to still be in the tree.
+                      if (changed == true && context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Parol o‘zgartirildi. Qayta kiring.'),
+                          ),
+                        );
+                        widget.onSignOut();
+                      }
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              _Section(
+                title: 'Mavzu',
+                children: [
+                  _ThemePicker(
+                    mode: widget.settings.themeMode,
+                    onSelect: (m) async {
+                      await widget.settings.setThemeMode(m);
+                      if (mounted) setState(() {});
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 22),
+              SizedBox(
+                height: 52,
+                child: OutlinedButton.icon(
+                  onPressed: widget.onSignOut,
+                  icon: const Icon(Icons.logout, size: 19),
+                  label: const Text(
+                    'Chiqish',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: p.dangerInk,
+                    side: BorderSide(color: p.dangerInk.withValues(alpha: 0.5)),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Chiqsangiz bu telefon chaqiruv bildirishnomalarini olmay qoladi.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 11.5, color: p.text3),
+              ),
             ],
           ),
         ),
@@ -1715,16 +1819,22 @@ class _SwitchRow extends StatelessWidget {
 /// and always with the way out attached: a warning a nurse cannot act on from
 /// where she is standing is just noise.
 class _Warning extends StatelessWidget {
-  const _Warning({required this.text, required this.onFix});
+  const _Warning({
+    super.key,
+    required this.text,
+    required this.onFix,
+    this.margin = const EdgeInsets.fromLTRB(10, 0, 10, 10),
+  });
 
   final String text;
   final VoidCallback onFix;
+  final EdgeInsets margin;
 
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
     return Container(
-      margin: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+      margin: margin,
       padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
       decoration: BoxDecoration(
         color: p.bannerBg(p.dangerInk),

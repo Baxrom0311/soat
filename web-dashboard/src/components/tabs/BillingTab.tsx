@@ -3,6 +3,7 @@ import { api, ApiError, openClinicBill } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import type { ClinicSelfBilling, EffectiveStatus } from '../../api/types';
 import { PrintIcon, WarningIcon } from '../Icons';
+import { fmtDay } from '../../lib/format';
 
 /** The vendor's contact details — online payment does not exist yet, so this IS the
  *  payment channel and must be impossible to miss on this screen. */
@@ -30,11 +31,7 @@ const STATUS_NOTE: Record<EffectiveStatus, string> = {
 
 function fmtDate(iso: string | null): string {
   if (!iso) return '—';
-  return new Date(iso).toLocaleDateString(undefined, {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  });
+  return fmtDay(iso);
 }
 
 function fmtMoney(amount: number | null, currency: string): string {

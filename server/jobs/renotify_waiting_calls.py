@@ -43,11 +43,21 @@ logger = logging.getLogger("jobs.renotify_waiting_calls")
 CLINIC_PAGE_SIZE = 500
 
 
-def should_renotify(waited_seconds: int) -> bool:
-    """Whether this minute is a re-alert minute for a call of this age.
+# How much earlier than the nominal interval a run may alert. The timer fires roughly a
+# minute apart, not exactly: without slack a run arriving at 59 seconds would wait for
+# the next one and stretch a one-minute repeat to two.
+INTERVAL_SLACK_SECONDS = 15
 
-    Stateless: the decision comes from the call's age, so nothing has to be
-    recorded and a missed run cannot leave a patient silently dropped.
+
+def should_renotify(waited_seconds: int, since_last_alert_seconds: int | None = None) -> bool:
+    """Whether a call of this age, last alerted this long ago, is due a re-alert.
+
+    Paced by calls.last_alerted_at rather than by which minute the timer happened to
+    fire in. The earlier rule was "alert when age-in-minutes is a multiple of five",
+    which needs exactly one run inside each minute; a timer that drifts by seconds
+    either lands twice in one minute (two alerts) or skips one (a ten-minute silence).
+    Time since the last alert has neither problem, and a missed run still cannot drop
+    a patient: the next run sees the same call, simply overdue.
 
     Every minute at first, because the first few minutes are when a nurse can
     still be reached before it matters. After RENOTIFY_SLOW_AFTER_MINUTES it
@@ -61,14 +71,17 @@ def should_renotify(waited_seconds: int) -> bool:
     after the fact, and often not at all. Shouting about those would bury the
     calls that are real.
     """
+    if since_last_alert_seconds is None:
+        since_last_alert_seconds = waited_seconds
     if waited_seconds < RENOTIFY_AFTER_SECONDS:
         return False
     if waited_seconds > RENOTIFY_MAX_HOURS * 3600:
         return False
-    minutes = waited_seconds // 60
-    if minutes < RENOTIFY_SLOW_AFTER_MINUTES:
-        return True
-    return minutes % RENOTIFY_SLOW_EVERY_MINUTES == 0
+    if waited_seconds < RENOTIFY_SLOW_AFTER_MINUTES * 60:
+        interval = RENOTIFY_AFTER_SECONDS
+    else:
+        interval = RENOTIFY_SLOW_EVERY_MINUTES * 60
+    return since_last_alert_seconds >= interval - INTERVAL_SLACK_SECONDS
 
 
 def collect(db: Session, now: datetime) -> list[dict]:
@@ -81,20 +94,41 @@ def collect(db: Session, now: datetime) -> list[dict]:
         for clinic in clinics:
             for call, room in call_repo.list_active_with_room_by_clinic(db, clinic.id):
                 waited = int((now - call.created_at).total_seconds())
-                if not should_renotify(waited):
+                # A repeat press alerts on its own and moves last_alerted_at, so the
+                # two never stack: this job waits a full interval after either.
+                since_last = int((now - (call.last_alerted_at or call.created_at)).total_seconds())
+                if not should_renotify(waited, since_last):
                     continue
                 due.append(
                     {
                         "clinic_id": clinic.id,
                         "clinic": clinic.name,
                         "call_id": call.id,
+                        "last_alerted_at": call.last_alerted_at,
                         "room_number": room.room_number,
                         "floor": room.floor,
                         "waited": waited,
                     }
                 )
         offset += CLINIC_PAGE_SIZE
+    # Shortest wait first. The unit is killed after TimeoutStartSec, and if a slow push
+    # provider means not everything fits, the calls it should reach are the ones a nurse
+    # can still answer in time -- not always whichever clinic has the lowest id.
+    due.sort(key=lambda row: row["waited"])
     return due
+
+
+def _claim(row: dict) -> bool:
+    """Takes this alert, unless the call was answered or already alerted since it was
+    read. Sends are slow and sequential, so by the time a row's turn comes a nurse may
+    have acknowledged it -- and buzzing phones after their cancel is worse than silence.
+    """
+    with SessionLocal() as db:
+        claimed = call_repo.claim_realert(
+            db, row["call_id"], previous=row["last_alerted_at"], now=datetime.now(timezone.utc)
+        )
+        db.commit()
+        return claimed
 
 
 def run(dry_run: bool = False) -> int:
@@ -123,7 +157,15 @@ def run(dry_run: bool = False) -> int:
             )
         return 0
 
+    sent = 0
     for row in due:
+        try:
+            if not _claim(row):
+                continue
+        except Exception:
+            # Could not record the alert; send anyway. A duplicate is the cheaper
+            # mistake when the alternative is a waiting patient nobody is told about.
+            logger.exception("Qayta xabar belgilanmadi: chaqiruv %s", row["call_id"])
         # Reuses the ordinary send path, so a repeat reaches both app generations
         # by exactly the same routing as the first alert. Each failure is already
         # swallowed in there; one clinic's dead token must not stop the next
@@ -135,8 +177,9 @@ def run(dry_run: bool = False) -> int:
             floor=row["floor"],
             waited_seconds=row["waited"],
         )
+        sent += 1
 
-    logger.info("Qayta xabar yuborildi: %d ta chaqiruv", len(due))
+    logger.info("Qayta xabar yuborildi: %d ta chaqiruv", sent)
     return 0
 
 

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using NurseCall.Core;
 
@@ -71,6 +72,40 @@ namespace NurseCall.Auth
                 // The session still works for this run even if it could not
                 // be saved; the nurse just signs in again after a restart.
             }
+        }
+
+        /// <summary>
+        /// Trades the current token for a fresh one, silently -- the port
+        /// of session_store.dart's <c>renew</c>. Tokens last ninety days
+        /// and this PC is left running for longer than that; without this
+        /// the ward would one morning find a login window where its alarm
+        /// used to be.
+        ///
+        /// Call from the UI thread (the result is applied on the thread
+        /// that called). Every failure is swallowed: the existing token is
+        /// still the valid one, and a session the server really has ended
+        /// is the feed's own 401 handling to report, not this method's.
+        /// Returns true only when a new token was stored.
+        /// </summary>
+        public async Task<bool> RenewAsync()
+        {
+            var before = Session;
+            if (before == null) return false;
+            Session renewed;
+            try
+            {
+                renewed = await _api.RefreshAsync();
+            }
+            catch
+            {
+                return false;
+            }
+            // Signed out (or signed in as somebody else) while the request
+            // was in flight: this answer belongs to a session that is gone.
+            if (!ReferenceEquals(Session, before)) return false;
+            if (renewed == null || string.IsNullOrEmpty(renewed.AccessToken)) return false;
+            SignIn(renewed);
+            return true;
         }
 
         public void SignOut()

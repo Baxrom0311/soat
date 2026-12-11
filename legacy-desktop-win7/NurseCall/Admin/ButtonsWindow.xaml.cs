@@ -109,6 +109,8 @@ namespace NurseCall.Admin
                 if (roomPicker.SelectedItem is not Room room) return;
                 try { await _api.PairButtonAsync(s.Code, room.Id).ConfigureAwait(true); await ReloadAsync(); }
                 catch (ApiException ex) { MessageBox.Show(this, ex.Message); }
+                // Not only ApiException: a timeout escaping this async handler would end the whole alarm process.
+                catch (Exception) { MessageBox.Show(this, "Serverga ulanib bo'lmadi — qayta urinib ko'ring"); }
             };
             Grid.SetColumn(pair, 2);
             grid.Children.Add(pair);

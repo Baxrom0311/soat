@@ -21,6 +21,11 @@
 // WiFi sozlamalari captive-portal (WiFiManager) orqali kiritiladi va ESP32
 // NVS xotirasida saqlanadi — firmware ichida SSID/parol yo'q.
 //
+// WiFi ulanishi va captive-portal ham networkTask ichida, BLOKLAMAYDIGAN
+// rejimda ishlaydi: RF qabul WiFi'dan MUSTAQIL — qurilma yoqilishi bilan
+// tugmalar tinglanadi, WiFi/portal kutilayotgan paytda bosilgan chaqiruvlar
+// NVS navbatiga yoziladi va tarmoq paydo bo'lganda yuboriladi.
+//
 // Kutubxonalar: sui77/rc-switch (EV1527/PT2262 dekodlash), ArduinoJson
 // (JSON body yasash), tzapu/WiFiManager (captive-portal provisioning),
 // ESP32 core WiFi/HTTPClient.
@@ -44,13 +49,27 @@
 // Ikkala task ham shu vaqt ichida kamida bir marta wdt_reset qilmasa
 // (masalan, WiFi/HTTP stack qotib qolsa), ESP32 avtomatik qayta yuklanadi.
 // Hamshira chaqiruvi hech qachon "sababsiz jim qolib" ketmasligi uchun muhim.
-// Bitta HTTP amal eng ko'pi ~10s (5s connect + 5s read) — 30s yetarli zaxira.
+// Bitta HTTP amal eng ko'pi ~15s: 5s TCP connect + 5s TLS handshake + 5s read.
+// DIQQAT: handshake chegarasi HTTPClient.setConnectTimeout/setTimeout bilan
+// O'RNATILMAYDI — WiFiClientSecure'da u alohida va standart qiymati 120s.
+// Shuning uchun har bir secure client'da setHandshakeTimeout() chaqiriladi
+// (pastdagi TLS_HANDSHAKE_TIMEOUT_SEC); aks holda handshake o'rtasida qotgan
+// ulanish watchdog'ni (30s) otib, qurilmani qayta yuklar edi.
 static const uint32_t WDT_TIMEOUT_SEC = 30;
+static const unsigned long TLS_HANDSHAKE_TIMEOUT_SEC = 5;
 
 // Captive-portal shu vaqt ichida sozlanmasa (o'rnatuvchi kelmadi/adashdi),
-// qurilma qayta yuklanadi — NVS'da eski to'g'ri sozlamalar bo'lsa, keyingi
-// bootda ular bilan qayta urinadi.
+// portal yopiladi va saqlangan sozlamalar bilan qayta ulanishga uriniladi;
+// ulanmasa portal yana ochiladi. Qurilma QAYTA YUKLANMAYDI — RF qabul va
+// navbat shu paytda ham ishlab turadi.
 static const uint32_t PORTAL_TIMEOUT_SEC = 180;
+// WiFi sozlamalari allaqachon saqlangan bo'lsa (masalan, tok o'chib yonganda
+// router ESP32'dan sekinroq ko'tariladi), portal qisqaroq ochiladi — saqlangan
+// tarmoqqa tezroq qayta uriniladi. Portal sahifasi ochilgan bo'lsa WiFiManager
+// vaqtni o'zi uzaytiradi, ya'ni o'rnatuvchi sozlayotgan paytda uzilmaydi.
+static const uint32_t PORTAL_TIMEOUT_SAVED_SEC = 60;
+// Saqlangan tarmoqqa bitta ulanish urinishi shuncha davom etadi (WDT'dan kichik).
+static const uint32_t WIFI_CONNECT_TIMEOUT_SEC = 20;
 
 // GPIO0 — ESP32 DevKit'dagi BOOT tugmasi. Startup'dan keyin shu tugma
 // FACTORY_RESET_HOLD_MS davomida uzluksiz bosib turilsa, saqlangan WiFi
@@ -92,7 +111,14 @@ static char g_chipId[13] = {0};    // 12 xonali kichik-harfli hex + '\0'
 static String g_provisioningSecret;
 static String g_deviceId;          // asosiy rejimda ishlatiladigan device_id
 static String g_deviceKey;         // asosiy rejimda ishlatiladigan device_key
-static bool g_provisioned = false; // true => asosiy (avtorizatsiyali) rejim
+// volatile: networkTask (core 0) yozadi, loop() (core 1) ham o'qiydi.
+static volatile bool g_provisioned = false; // true => asosiy (avtorizatsiyali) rejim
+// g_deviceId/g_deviceKey String'larini himoyalaydi: pollAnnounce (core 0) kalit
+// almashganda ularni qayta yozadi, makePressId (core 1) esa shu paytda
+// g_deviceId.c_str() ni o'qiyotgan bo'lishi mumkin — himoyasiz bu bo'shatilgan
+// buferni o'qish edi. Qolgan barcha o'quvchilar yozuvchi bilan bir taskda
+// (networkTask), ularga qulf kerak emas.
+static SemaphoreHandle_t g_credMutex = nullptr;
 // Server shu qurilmaning kalitini ketma-ket necha marta rad etdi (401).
 //
 // Eng ko'p uchraydigan "yangi qurilma chiqmayapti" holati: qurilma oldin
@@ -171,6 +197,11 @@ struct PendingCall {
   // 0 == bosilgan paytda soat hali sinxronlanmagan edi.
   uint32_t firstAttemptEpoch;
   uint8_t attempts;
+  // false == NVS'dan tiklangan va haqiqiy yoshi hali aniqlanmagan (soat
+  // sinxronlanmagan): firstAttemptMs vaqtincha "shu boot vaqti" bo'lib turadi.
+  bool ageKnown;
+  // Shu yozuv necha marta qayta yuklanishdan keyin NVS'dan tiklangan.
+  uint8_t restores;
 };
 // 8 -> 32: bir necha daqiqalik tarmoq uzilishida 8+ bemor chaqirsa, eng eski
 // (ehtimol eng shoshilinch) chaqiruv navbatga yangi joy ochish uchun jimgina
@@ -184,12 +215,75 @@ static size_t pendingCount = 0;
 // qurilma qayta yuklansa (WiFi stack qotib watchdog otsa yoki tok o'chsa --
 // ikkalasi ham aynan uzilish paytida bo'ladigan narsa), navbatdagi har bir
 // bemor chaqiruvi izsiz yo'qolardi.
-static const char *PENDING_NVS_KEY = "pending";
-struct StoredPending {
+//
+// Bosilish serverga BIRINCHI yuborish urinishidan OLDIN yoziladi (avval faqat
+// birinchi urinish muvaffaqiyatsiz bo'lgandan keyin yozilardi — urinish paytida
+// qayta yuklansa chaqiruv yo'qolardi). Flash eskirishi: har bosilishga ikki
+// kichik yozuv (qo'shish + o'chirish); qayta urinishlarda hech narsa yozilmaydi.
+// NVS yozuvlarni sahifalar bo'ylab taqsimlaydi, kuniga yuzlab bosilish ham
+// flash resursidan o'nlab yillar past.
+static const char *PENDING_NVS_KEY = "pending2";
+// Eski format (restores maydonisiz). Firmware yangilangandan keyingi birinchi
+// bootda o'qilib, yangi kalitga ko'chiriladi.
+static const char *PENDING_NVS_KEY_LEGACY = "pending";
+struct LegacyStoredPending {
   uint32_t code;
   uint32_t firstAttemptEpoch;
   char pressId[48];
 };
+struct StoredPending {
+  uint32_t code;
+  uint32_t firstAttemptEpoch;
+  char pressId[48];
+  uint8_t restores;
+  // Yoshi hali soat bo'yicha aniqlanmagan yozuv shu paytgacha necha soniya
+  // "yashagan" (qurilma ishlab turgan vaqt, barcha bootlar bo'yicha yig'indi).
+  // restores'dan keyingi tekislash (padding) baytlarida turadi — struct hajmi
+  // o'zgarmaydi, eski yozuvlarda 0 bo'lib o'qiladi.
+  uint16_t usedSec;
+};
+// usedSec padding ichida turishi va NVS blob formati o'zgarmasligi kafolati.
+static_assert(sizeof(StoredPending) == 60, "StoredPending NVS formati o'zgardi — yangi NVS kaliti kerak");
+// Yoshi soat bo'yicha noma'lum yozuv abadiy yashab qolmasligi va juda kech
+// "yangi chaqiruv" bo'lib yetib bormasligi uchun:
+//  (1) ishlagan vaqt bootlar bo'yicha YIG'ILADI (usedSec): yozuv jami
+//      PENDING_MAX_AGE_MS ishlagandan keyin tashlanadi — har bootda yangidan
+//      30 daqiqa emas. Yig'indi NVS'ga navbat o'zgarganda va uzilish paytida
+//      har PENDING_UPTIME_SAVE_INTERVAL_MS'da yoziladi, shuning uchun to'satdan
+//      o'chishda eng ko'pi shu interval hisobdan tushib qoladi.
+//  (2) bosilganda ham soat yo'q bo'lgan (firstAttemptEpoch == 0) yozuv shuncha
+//      marta qayta yuklanishdan omon chiqqan bo'lsa, keyingi bootda
+//      tiklanmaydi — (1) dagi tushib qolgan intervallar yig'ilib ketmasin.
+//      Vaqti ma'lum yozuvlarga bu chegara QO'LLANMAYDI: ularning haqiqiy yoshi
+//      soat kelishi bilan aniq hisoblanadi (30 daqiqalik qoida).
+static const uint8_t PENDING_MAX_RESTORES = 3;
+static const unsigned long PENDING_UPTIME_SAVE_INTERVAL_MS = 5UL * 60UL * 1000UL;
+static unsigned long g_lastPendingSaveMs = 0;
+
+// ---- HTTPS doimiy ishlamay qolsa o'z-o'zini tiklash ----
+// WiFi ulangan, lekin HTTPS ketma-ket shuncha marta VA shuncha vaqt davomida
+// tarmoq/TLS darajasida muvaffaqiyatsiz bo'lsa (qotgan WiFi/DNS/TLS stack,
+// SNTP boshlanmay qolgan), qurilma o'zini qayta yuklaydi. Kutish har qayta
+// yuklashda ikki baravar uzayadi (10 -> 20 -> 40 -> 80 -> 160 daqiqa), shuning
+// uchun server haqiqatan ham uzoq vaqt o'chiq bo'lsa reboot-loop bo'lmaydi.
+// Navbat NVS'da, qayta yuklash uni yo'qotmaydi. Daraja RTC xotirada saqlanadi
+// (dasturiy reset'dan omon chiqadi, tok o'chsa nolga qaytadi) va birinchi
+// muvaffaqiyatli HTTPS javobida nolga tushadi.
+static const uint16_t HTTPS_FAIL_RESTART_MIN_COUNT = 10;
+static const unsigned long HTTPS_FAIL_RESTART_BASE_MS = 10UL * 60UL * 1000UL;
+static const uint32_t HTTPS_FAIL_RESTART_MAX_LEVEL = 4;
+static const uint32_t RESTART_BACKOFF_MAGIC = 0x4E43424BUL; // "NCBK"
+struct RestartBackoff {
+  uint32_t magic;
+  uint32_t level;
+};
+static RTC_NOINIT_ATTR RestartBackoff g_restartBackoff;
+static uint16_t g_httpsFailCount = 0;
+static unsigned long g_httpsFailingSinceMs = 0;
+
+// WiFiManager faqat networkTask (core 0) ichida ishlatiladi. Global obyekt
+// emas, ko'rsatkich: konstruktori WiFi/Arduino tayyor bo'lgandan keyin ishlasin.
+static WiFiManager *g_wm = nullptr;
 
 // Tarmoq qaytganda navbat bitta o'tishda shuncha chaqiruvgacha bo'shatiladi.
 // Avval har RETRY_INTERVAL_MS'da faqat bittasi yuborilardi: uzilish paytida
@@ -198,8 +292,13 @@ struct StoredPending {
 static const int PENDING_DRAIN_PER_PASS = 8;
 
 void checkWiFiFactoryReset();
-void connectToWiFi();
+void startWiFi();
+void tryConnectOrOpenPortal();
+bool serviceWiFi();
+String setupApName();
 void ensureWiFiConnected();
+void noteHttpsOutcome(bool transportOk);
+void maybeRestartOnHttpsFailure();
 void syncTimeWithNtp();
 String readCappedResponse(HTTPClient &http);
 void computeChipId();
@@ -213,8 +312,10 @@ SendResult sendCallToServer(unsigned long code, const char *pressId);
 void maybeSendHeartbeat(unsigned long nowMs);
 void sendHeartbeat();
 void noteKeyRejected();
-void enqueuePending(unsigned long code, const char *pressId);
+void addPending(unsigned long code, const char *pressId);
+void removePendingAt(size_t logicalIdx);
 void dequeuePending();
+void resolvePendingAges(unsigned long nowMs);
 void processPendingQueue(unsigned long nowMs);
 void savePendingQueue();
 void loadPendingQueue();
@@ -234,6 +335,17 @@ void setup() {
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
   checkWiFiFactoryReset();
 
+  // Parol WPA2 talabidan qisqa bo'lsa WiFiManager portalni OCHIQ (parolsiz) AP
+  // qilib ochadi — buni kompilyatsiya paytida ushlaymiz.
+  static_assert(sizeof(SETUP_AP_PASSWORD) - 1 >= 8, "SETUP_AP_PASSWORD kamida 8 belgi bo'lishi kerak");
+
+  if (g_restartBackoff.magic != RESTART_BACKOFF_MAGIC) {
+    g_restartBackoff.magic = RESTART_BACKOFF_MAGIC;
+    g_restartBackoff.level = 0;
+  }
+
+  g_credMutex = xSemaphoreCreateMutex();
+
   WiFi.mode(WIFI_STA); // Enable the radio entropy source before generating bootstrap secrets.
   loadProvisioningState();
   if (g_provisioned) {
@@ -245,16 +357,16 @@ void setup() {
   esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
   esp_task_wdt_add(NULL);
 
-  connectToWiFi();
-  syncTimeWithNtp();
-
-  // NTP'dan keyin: tiklangan chaqiruvlarning yoshini hisoblash uchun soat kerak.
+  // Soat hali sinxronlanmagan (WiFi ham yo'q) — tiklangan chaqiruvlar yoshi
+  // keyinroq, NTP kelganda aniqlanadi (resolvePendingAges).
   if (g_provisioned) loadPendingQueue();
 
   callQueue = xQueueCreate(CALL_QUEUE_DEPTH, sizeof(QueuedPress));
-  // Tarmoq ishlari core 0'da (WiFi stack ham shu yerda), loop() core 1'da qoladi.
-  xTaskCreatePinnedToCore(networkTask, "network", 8192, nullptr, 1, nullptr, 0);
 
+  // RF qabul WiFi'dan OLDIN yoqiladi. Avval bu connectToWiFi()'dan keyin edi:
+  // boot paytida WiFi yo'q bo'lsa (tok o'chib yondi, router hali ko'tarilmagan)
+  // qurilma 180 soniya portalda turib, shu vaqt ichidagi barcha bosilishlarni
+  // umuman eshitmas edi — navbatga ham tushmasdi.
   if (g_provisioned) {
     mySwitch.enableReceive(RF_RECEIVER_PIN);
     Serial.printf("RF receiver GPIO%d pinda tinglanmoqda...\n", RF_RECEIVER_PIN);
@@ -264,11 +376,15 @@ void setup() {
     // enableReceive() chaqiriladi.
     Serial.println("RF receiver hali YOQILMAGAN — qurilma dashboard'da biriktirilishini kutmoqda.");
   }
+
+  // Tarmoq ishlari core 0'da (WiFi stack ham shu yerda), loop() core 1'da qoladi.
+  // WiFi ulanishi, captive-portal va NTP ham shu task ichida — setup()/loop()
+  // ularni hech qachon kutmaydi.
+  xTaskCreatePinnedToCore(networkTask, "network", 8192, nullptr, 1, nullptr, 0);
 }
 
 void loop() {
   esp_task_wdt_reset();
-  ensureWiFiConnected();
 
   // Qurilma zero-touch orqali endigina biriktirilgan bo'lsa: RF interruptni
   // shu (core 1) core'dan o'zimiz yoqamiz, networkTask (core 0) emas -- shu
@@ -357,42 +473,102 @@ void checkWiFiFactoryReset() {
   Serial.println("BOOT tugmasi 5 soniyadan oldin qo'yib yuborildi, WiFi reset bekor qilindi.");
 }
 
-// WiFi'ga birinchi ulanish. WiFiManager avval NVS'dagi saqlangan sozlamalar
-// bilan ulanishga urinadi; ulolmasa (yoki sozlamalar yo'q bo'lsa)
-// "NurseCall-<device_id yoki chip ID>" nomli captive-portal AP ochadi —
-// o'rnatuvchi telefondan ulanib klinika WiFi'sini tanlaydi. Portal
-// PORTAL_TIMEOUT_SEC ichida sozlanmasa, qurilma qayta yuklanadi.
-void connectToWiFi() {
-  WiFi.mode(WIFI_STA);
+// Sozlash AP'sining nomi. Har qurilmada NOYOB bo'lishi shart: tok o'chib
+// yonganda bir nechta qabul qilgich bir vaqtda portal ochsa, bir xil SSID
+// ostida qaysi biri sozlanayotganini ajratib bo'lmaydi. Shuning uchun
+// SETUP_AP_NAME to'ldirilgan bo'lsa ham oxiriga chip ID'ning so'nggi 4 belgisi
+// qo'shiladi; bo'sh bo'lsa "NurseCall-<device_id yoki chip ID>".
+String setupApName() {
+  if (strlen(SETUP_AP_NAME) > 0) {
+    // SSID eng ko'pi 32 belgi: nom 27 gacha kesiladi + "-" + 4 belgi.
+    String base = String(SETUP_AP_NAME).substring(0, 27);
+    return base + "-" + String(g_chipId).substring(8);
+  }
+  return String("NurseCall-") + (g_provisioned ? g_deviceId : String(g_chipId));
+}
 
-  WiFiManager wm;
-  wm.setConfigPortalTimeout(PORTAL_TIMEOUT_SEC);
+// networkTask boshida bir marta chaqiriladi. WiFiManager BLOKLAMAYDIGAN rejimda:
+// saqlangan sozlamalar bilan ulana olmasa captive-portal ochadi va darhol
+// qaytadi — portal serviceWiFi() ichidagi process() orqali xizmat qilinadi.
+void startWiFi() {
+  g_wm = new WiFiManager();
+  g_wm->setConfigPortalBlocking(false);
+  g_wm->setConnectTimeout(WIFI_CONNECT_TIMEOUT_SEC);
+  if (strcmp(SETUP_AP_PASSWORD, "CHANGE-ME-setup-password") == 0) {
+    Serial.println("OGOHLANTIRISH: SETUP_AP_PASSWORD config.h.example'dagi namuna qiymatida qolgan — "
+                   "ishlab chiqarish qurilmasiga flash qilishdan oldin o'zgartiring.");
+  }
+  tryConnectOrOpenPortal();
+}
 
-  // SETUP_AP_NAME to'ldirilgan bo'lsa aynan shu ishlatiladi; bo'sh bo'lsa
-  // (ko'p qurilmali o'rnatishlarda noyob bo'lishi uchun) chip ID'ga qaytiladi.
-  String apName = String(SETUP_AP_NAME).length() > 0
-      ? String(SETUP_AP_NAME)
-      : String("NurseCall-") + (g_provisioned ? g_deviceId : String(g_chipId));
+// Saqlangan sozlamalar bilan ulanishga urinadi (eng ko'pi
+// WIFI_CONNECT_TIMEOUT_SEC bloklaydi — WDT'dan kichik); ulanmasa portal ochadi.
+void tryConnectOrOpenPortal() {
+  g_wm->setConfigPortalTimeout(g_wm->getWiFiIsSaved() ? PORTAL_TIMEOUT_SAVED_SEC : PORTAL_TIMEOUT_SEC);
+
+  String apName = setupApName();
   Serial.printf("WiFi'ga ulanmoqda (saqlangan sozlamalar; bo'lmasa portal: %s)...\n", apName.c_str());
 
-  // MUHIM: portal ochilsa autoConnect() bir necha daqiqagacha bloklanadi —
-  // 30 soniyalik task watchdog shu paytda otib yubormasligi uchun loop
-  // taskni watchdog'dan vaqtincha chiqarib turamiz, keyin qaytaramiz.
-  esp_task_wdt_delete(NULL);
+  esp_task_wdt_reset();
+  bool connected = g_wm->autoConnect(apName.c_str(), SETUP_AP_PASSWORD);
+  esp_task_wdt_reset();
 
-  bool connected = wm.autoConnect(apName.c_str(), SETUP_AP_PASSWORD);
+  if (connected) {
+    Serial.printf("WiFi ulandi. IP manzil: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("WiFi'ga ulanib bo'lmadi — sozlash portali ochiq. RF qabul va navbat ishlab turibdi.");
+  }
+}
 
-  esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
-  esp_task_wdt_add(NULL);
+// networkTask'ning har aylanishida chaqiriladi: portalga xizmat qiladi, portal
+// vaqti tugasa saqlangan tarmoqqa qayta urinadi, WiFi birinchi marta ulanganda
+// NTP'ni boshlaydi, ish paytida uzilsa reconnect qiladi. Portal ochiq bo'lsa
+// true qaytaradi (chaqiruvchi shunda aylanishni tezlashtiradi — portal sahifasi
+// sekin ochilmasligi uchun).
+bool serviceWiFi() {
+  static bool timeConfigured = false;
 
-  if (!connected) {
-    Serial.println("Portal vaqti tugadi yoki WiFi'ga ulanib bo'lmadi, to'liq qayta yuklanmoqda...");
-    delay(100);
-    ESP.restart();
+  if (g_wm->getConfigPortalActive()) {
+    // DNS + HTTP so'rovlari; vaqt tugagan bo'lsa portalni o'zi yopadi.
+    // O'rnatuvchi sozlamani saqlasa, shu yerda ulanadi.
+    g_wm->process();
+    esp_task_wdt_reset();
+    if (g_wm->getConfigPortalActive()) {
+      // Portal ochilganda WiFiManager STA'ni o'chiradi (ulanmagan STA kanal
+      // skanerlab, sozlash AP'sini javobsiz qilib qo'yadi). O'rnatuvchi
+      // noto'g'ri parol saqlasa, ulanish urinishi STA'ni qayta yoqadi va
+      // bloklamaydigan rejimda kutubxona uni o'chirmaydi (bloklovchi rejimda
+      // o'chiradi). Shu yerda o'sha ishni o'zimiz qilamiz: process() ulanish
+      // urinishi tugagandan keyingina qaytadi, demak "portal ochiq + STA yoqiq
+      // + ulanmagan" == saqlash muvaffaqiyatsiz bo'ldi.
+      if ((WiFi.getMode() & WIFI_MODE_STA) && WiFi.status() != WL_CONNECTED) {
+        Serial.println("Portal: kiritilgan WiFi'ga ulanib bo'lmadi — AP barqaror turishi uchun STA o'chirildi. "
+                       "Portalda qayta urinib ko'ring.");
+        WiFi.disconnect();
+        WiFi.enableSTA(false);
+      }
+      return true;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("Portal vaqti tugadi, saqlangan WiFi sozlamalari bilan qayta urinilmoqda...");
+      tryConnectOrOpenPortal();
+      return g_wm->getConfigPortalActive();
+    }
+    Serial.printf("WiFi ulandi. IP manzil: %s\n", WiFi.localIP().toString().c_str());
   }
 
-  Serial.println();
-  Serial.printf("WiFi ulandi. IP manzil: %s\n", WiFi.localIP().toString().c_str());
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!timeConfigured) {
+      timeConfigured = true;
+      syncTimeWithNtp();
+    }
+    return false;
+  }
+
+  // WiFi yo'q paytdagi HTTPS xatolari "qotgan stack" belgisi emas.
+  g_httpsFailCount = 0;
+  ensureWiFiConnected();
+  return false;
 }
 
 // WiFi ulangandan keyin, birinchi HTTPS chaqiruvdan OLDIN vaqtni NTP orqali
@@ -401,6 +577,8 @@ void connectToWiFi() {
 // chegaralangan: NTP portlari klinika tarmog'ida bloklangan bo'lsa ham qurilma
 // abadiy osilib qolmaydi -- shunchaki ogohlantirib davom etadi (keyingi HTTPS
 // chaqiruvlar muvaffaqiyatsiz bo'lib, odatdagi retry-navbat orqali qayta uriniladi).
+// SNTP fonda urinishda davom etadi. networkTask ichida chaqiriladi (WiFi
+// birinchi marta ulanganda) — RF qabulni kutdirmaydi.
 void syncTimeWithNtp() {
   configTime(0, 0, "pool.ntp.org", "time.google.com");
   Serial.print("NTP orqali vaqt sinxronlanmoqda");
@@ -420,8 +598,8 @@ void syncTimeWithNtp() {
   Serial.printf("\nVaqt sinxronlandi: %s", ctime(&now));
 }
 
-// Loop ichida chaqiriladi: agar WiFi uzilib qolgan bo'lsa, qayta ulanishga
-// harakat qiladi. Interval 15s — sekin DHCP'li klinika tarmoqlarida har 5s
+// serviceWiFi() ichidan (networkTask) chaqiriladi: agar WiFi uzilib qolgan
+// bo'lsa, qayta ulanishga harakat qiladi. Interval 15s — sekin DHCP'li klinika tarmoqlarida har 5s
 // reconnect chaqirish hali tugamagan assotsiatsiyani uzib, qurilmani abadiy
 // "ulanmoqda" holatida qoldirishi mumkin edi. Sozlamalar NVS'da saqlangani
 // uchun WiFi.reconnect() yetarli — SSID/parol keraksiz.
@@ -504,6 +682,10 @@ void clearProvisioningState() {
   prefs.begin(PROVISION_NVS_NAMESPACE, false);
   prefs.remove("device_id");
   prefs.remove("device_key"); // Preserve the bootstrap identity across WiFi/factory reset.
+  // Yuborilmagan chaqiruvlar navbati ham: ular OLDINGI klinikaning tugmalariga
+  // tegishli, yangi biriktiruvdan keyin yangi kalit bilan qayta yuborilmasligi kerak.
+  prefs.remove(PENDING_NVS_KEY);
+  prefs.remove(PENDING_NVS_KEY_LEGACY);
   prefs.end();
 }
 
@@ -528,6 +710,7 @@ void pollAnnounce(unsigned long nowMs) {
 
   WiFiClientSecure secureClient;
   secureClient.setCACert(LETSENCRYPT_ROOT_CA);
+  secureClient.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_SEC);
 
   HTTPClient http;
   String url = String("https://") + SERVER_HOST + ":" + String(SERVER_PORT) + ANNOUNCE_PATH;
@@ -546,6 +729,7 @@ void pollAnnounce(unsigned long nowMs) {
   // biriktirish huquqini beradi. Serial portga ulangan har kim uni ko'rardi.
   Serial.printf("Announce: POST %s (chip_id=%s)\n", url.c_str(), g_chipId);
   int httpCode = http.POST(body);
+  noteHttpsOutcome(httpCode > 0);
 
   if (httpCode <= 0) {
     Serial.printf("Announce so'rovi muvaffaqiyatsiz, xatolik: %s\n", http.errorToString(httpCode).c_str());
@@ -612,7 +796,18 @@ void pollAnnounce(unsigned long nowMs) {
     // saqlamaganmiz (aks holda g_provisioned allaqachon true bo'lardi),
     // shuning uchun "eski kalitni davom ettirish" imkoni yo'q — faqat
     // log qilib qayta urinishda davom etamiz.
-    Serial.println("OGOHLANTIRISH: device_key bo'sh qaytdi (kutilmagan holat). Qayta urinishda davom etilmoqda.");
+    //
+    // Amalda bu shunday yuz beradi: dashboard'da "Bog'lash" bosilgan, lekin
+    // qurilma kalitni olib ulgurmagan (tok/WiFi uzilgan) va serverdagi kalit
+    // berish oynasi (15 daqiqa) yopilgan. Server endi kalitni QAYTA bermaydi,
+    // shuning uchun kutish o'z-o'zidan tuzalmaydi — nima qilish kerakligi
+    // aniq yoziladi. Announce davom etadi: qurilma o'chirib qayta
+    // biriktirilgach, keyingi javobda yangi kalit keladi.
+    Serial.printf("XATO: server bu qurilmani %s sifatida biriktirilgan deb biladi, lekin kalit berish "
+                  "oynasi yopilgan (device_key bo'sh).\n", newDeviceId);
+    Serial.printf("  YECHIM: dashboard'da %s qurilmasini O'CHIRING, so'ng chip_id=%s ni qayta biriktiring. "
+                  "Qurilma kutishda davom etadi (har %u soniyada qayta so'raydi).\n",
+                  newDeviceId, g_chipId, (unsigned)(ANNOUNCE_INTERVAL_MS / 1000));
     return;
   }
   if (strlen(newDeviceId) > MAX_DEVICE_ID_LEN) {
@@ -634,8 +829,12 @@ void pollAnnounce(unsigned long nowMs) {
   prefs.end();
 
   bool wasProvisioned = g_provisioned;
+  // loop() (core 1) shu paytda makePressId ichida g_deviceId'ni o'qiyotgan
+  // bo'lishi mumkin — String qayta ajratilayotganda o'qimasligi uchun qulf.
+  xSemaphoreTake(g_credMutex, portMAX_DELAY);
   g_deviceId = newDeviceId;
   g_deviceKey = newDeviceKey;
+  xSemaphoreGive(g_credMutex);
   g_keyRejectedCount = 0;
   g_provisioned = true;
 
@@ -682,7 +881,11 @@ bool isDuplicate(unsigned long code, unsigned long nowMs) {
 // Har bosilish uchun noyob idempotensiya kaliti. Server shu kalit bo'yicha
 // takroriy yuborishni taniydi (javob yo'qolganda ham dublikat bo'lmaydi).
 void makePressId(char *out, size_t outSize) {
+  // Qulf: pollAnnounce (core 0) kalit almashganda g_deviceId'ni qayta yozadi.
+  // Qulf mikrosoniyalar ushlanadi, RF o'qishni sezilarli kechiktirmaydi.
+  xSemaphoreTake(g_credMutex, portMAX_DELAY);
   snprintf(out, outSize, "%s-%08x%08x", g_deviceId.c_str(), (unsigned)esp_random(), (unsigned)millis());
+  xSemaphoreGive(g_credMutex);
 }
 
 // http.getString() javob tanasini hech qanday hajm chegarasiz to'liq String'ga
@@ -703,14 +906,18 @@ String readCappedResponse(HTTPClient &http) {
 }
 
 // ---- Tarmoq taski (core 0) ----
-// Barcha bloklovchi HTTPS ishlari faqat shu yerda: navbatdan chaqiruv olish,
-// retry-navbat, heartbeat. Har amal orasida watchdog to'ydiriladi — bitta
-// amal maksimal ~10s, WDT esa 30s.
+// Barcha bloklovchi ishlar faqat shu yerda: WiFi ulanishi/portal, navbatdan
+// chaqiruv olish, retry-navbat, heartbeat. Har amal orasida watchdog
+// to'ydiriladi — bitta amal maksimal ~15-20s, WDT esa 30s.
 void networkTask(void *arg) {
   (void)arg;
   esp_task_wdt_add(NULL);
 
+  startWiFi();
+
   for (;;) {
+    esp_task_wdt_reset();
+    bool portalActive = serviceWiFi();
     esp_task_wdt_reset();
 
     if (!g_provisioned) {
@@ -719,18 +926,45 @@ void networkTask(void *arg) {
       // hali noma'lum, callQueue ham hech qachon to'lmaydi chunki RF
       // receiver bu bosqichda yoqilmagan).
       pollAnnounce(millis());
-      vTaskDelay(pdMS_TO_TICKS(200));
+      maybeRestartOnHttpsFailure();
+      vTaskDelay(pdMS_TO_TICKS(portalActive ? 10 : 200));
       continue;
     }
 
+    // 1) Yangi bosilishlar AVVAL NVS navbatiga yoziladi, keyin yuboriladi:
+    //    yuborish paytida qurilma qayta yuklansa (watchdog, tok) ham chaqiruv
+    //    yo'qolmaydi. callQueue'da to'planganlarning hammasi bitta NVS yozuvi
+    //    bilan ko'chiriladi. Portal ochiq bo'lsa qisqa kutiladi — portal
+    //    sahifasiga xizmat sekinlashmasligi uchun.
     QueuedPress press;
-    if (xQueueReceive(callQueue, &press, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      SendResult result = sendCallToServer(press.code, press.pressId);
+    size_t fresh = 0;
+    if (xQueueReceive(callQueue, &press, pdMS_TO_TICKS(portalActive ? 10 : 1000)) == pdTRUE) {
+      do {
+        addPending(press.code, press.pressId);
+        fresh++;
+      } while (fresh < PENDING_QUEUE_SIZE && xQueueReceive(callQueue, &press, 0) == pdTRUE);
+      savePendingQueue();
+    }
+
+    // 2) Hozirgina kelganlar eski navbatdan OLDIN yuboriladi (ular navbat
+    //    oxirida turibdi): hozir chaqirayotgan bemor eng muhimi. Vaqtinchalik
+    //    xato bo'lsa navbatda qoladi va processPendingQueue qayta urinadi.
+    if (fresh > pendingCount) fresh = pendingCount;
+    size_t idx = pendingCount - fresh;
+    bool removed = false;
+    while (idx < pendingCount) {
+      PendingCall &p = pendingQueue[(pendingHead + idx) % PENDING_QUEUE_SIZE];
+      esp_task_wdt_reset();
+      SendResult result = sendCallToServer(p.code, p.pressId);
       if (result == SEND_RETRYABLE) {
-        // Tarmoq/server vaqtincha ishlamayapti — chaqiruv yo'qolmasligi
-        // uchun navbatga qo'yamiz, tarmoq tiklanganda qayta yuboriladi.
-        enqueuePending(press.code, press.pressId);
+        break;  // tarmoq/server tayyor emas — qolganlari ham navbatda kutadi
       }
+      // Muvaffaqiyat yoki doimiy xato (401/404): navbatdan chiqadi.
+      removePendingAt(idx);
+      removed = true;
+    }
+    if (removed) {
+      savePendingQueue();
     }
 
     unsigned long nowMs = millis();
@@ -742,7 +976,74 @@ void networkTask(void *arg) {
       esp_task_wdt_reset();
       pollAnnounce(millis());
     }
+    maybeRestartOnHttpsFailure();
   }
+}
+
+// Har HTTPS so'rovdan keyin chaqiriladi. transportOk == server HTTP javob
+// qaytardi (kodi qanday bo'lishidan qat'i nazar — TCP+TLS ishladi degani).
+void noteHttpsOutcome(bool transportOk) {
+  if (transportOk) {
+    g_httpsFailCount = 0;
+    g_restartBackoff.level = 0;
+    return;
+  }
+  if (g_httpsFailCount == 0) {
+    g_httpsFailingSinceMs = millis();
+  }
+  if (g_httpsFailCount < UINT16_MAX) {
+    g_httpsFailCount++;
+  }
+}
+
+// WiFi ulangan holda HTTPS uzoq vaqt umuman ishlamasa, qurilmani qayta
+// yuklaydi (yuqoridagi HTTPS_FAIL_RESTART_* izohiga qarang). callQueue'da hali
+// NVS'ga yozilmagan bosilishlar restart'dan bevosita oldin navbatga ko'chiriladi.
+void maybeRestartOnHttpsFailure() {
+  if (g_httpsFailCount < HTTPS_FAIL_RESTART_MIN_COUNT) {
+    return;
+  }
+  uint32_t level = g_restartBackoff.level;
+  if (level > HTTPS_FAIL_RESTART_MAX_LEVEL) level = HTTPS_FAIL_RESTART_MAX_LEVEL;
+  unsigned long thresholdMs = HTTPS_FAIL_RESTART_BASE_MS << level;
+  if (millis() - g_httpsFailingSinceMs < thresholdMs) {
+    return;
+  }
+
+  Serial.printf("OGOHLANTIRISH: HTTPS %u marta ketma-ket, %lu daqiqadan beri ishlamayapti (WiFi ulangan) — "
+                "qurilma qayta yuklanmoqda.\n",
+                (unsigned)g_httpsFailCount, (millis() - g_httpsFailingSinceMs) / 60000UL);
+  Serial.flush();
+  if (level < HTTPS_FAIL_RESTART_MAX_LEVEL) {
+    g_restartBackoff.level = level + 1;
+  }
+
+  // ENG OXIRGI qadam: callQueue'da turgan (hali NVS'ga yozilmagan) bosilishlar
+  // navbatga ko'chiriladi va yoziladi, so'ng DARHOL restart — oradan log ham,
+  // kutish ham yo'q. Avval navbat bo'shligi tekshirilib, keyin log + NVS +
+  // 100ms kutish bo'lardi: shu oraliqda bosilgan tugma yo'qolardi. (Oxirgi
+  // xQueueReceive bilan ESP.restart() orasida mikrosoniyalik oraliq qoladi —
+  // uni yopib bo'lmaydi, RF dekodlash bitta kadrga millisekundlar oladi.)
+  if (g_provisioned) {
+    if (callQueue != nullptr) {
+      QueuedPress press;
+      while (xQueueReceive(callQueue, &press, 0) == pdTRUE) {
+        addPending(press.code, press.pressId);
+      }
+    }
+    savePendingQueue();
+    if (callQueue != nullptr) {
+      // NVS yozuvi (millisekundlar) paytida kelgan bo'lsa — yana bir marta.
+      QueuedPress press;
+      bool late = false;
+      while (xQueueReceive(callQueue, &press, 0) == pdTRUE) {
+        addPending(press.code, press.pressId);
+        late = true;
+      }
+      if (late) savePendingQueue();
+    }
+  }
+  ESP.restart();
 }
 
 // EV1527 kodini backendga POST qiladi va javobni Serial'ga log qiladi.
@@ -757,6 +1058,7 @@ SendResult sendCallToServer(unsigned long code, const char *pressId) {
 
   WiFiClientSecure secureClient;
   secureClient.setCACert(LETSENCRYPT_ROOT_CA);
+  secureClient.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_SEC);
 
   HTTPClient http;
   String url = String("https://") + SERVER_HOST + ":" + String(SERVER_PORT) + SERVER_PATH;
@@ -778,6 +1080,7 @@ SendResult sendCallToServer(unsigned long code, const char *pressId) {
   Serial.printf("POST %s -> %s\n", url.c_str(), body.c_str());
 
   int httpCode = http.POST(body);
+  noteHttpsOutcome(httpCode > 0);
   SendResult result;
 
   if (httpCode > 0) {
@@ -844,6 +1147,7 @@ void noteKeyRejected() {
 void sendHeartbeat() {
   WiFiClientSecure secureClient;
   secureClient.setCACert(LETSENCRYPT_ROOT_CA);
+  secureClient.setHandshakeTimeout(TLS_HANDSHAKE_TIMEOUT_SEC);
 
   HTTPClient http;
   String url = String("https://") + SERVER_HOST + ":" + String(SERVER_PORT) + HEARTBEAT_PATH;
@@ -861,6 +1165,7 @@ void sendHeartbeat() {
   serializeJson(doc, body);
 
   int httpCode = http.POST(body);
+  noteHttpsOutcome(httpCode > 0);
 
   if (httpCode == 200) {
     g_keyRejectedCount = 0;
@@ -877,9 +1182,11 @@ void sendHeartbeat() {
   http.end();
 }
 
-// Kodni offline retry-navbatga qo'shadi. Navbat to'la bo'lsa, eng eski yozuv
-// ogohlantirish bilan tashlab yuboriladi — eng yangi chaqiruvlar muhimroq.
-void enqueuePending(unsigned long code, const char *pressId) {
+// Kodni navbat oxiriga qo'shadi (NVS'ga YOZMAYDI — chaqiruvchi bir nechta
+// bosilishni qo'shib, keyin bir marta savePendingQueue() chaqiradi). Navbat
+// to'la bo'lsa, eng eski yozuv ogohlantirish bilan tashlab yuboriladi — eng
+// yangi chaqiruvlar muhimroq.
+void addPending(unsigned long code, const char *pressId) {
   if (pendingCount == PENDING_QUEUE_SIZE) {
     Serial.printf("OGOHLANTIRISH: offline navbat to'la, eng eski kod %lu tashlab yuborildi.\n",
                   pendingQueue[pendingHead].code);
@@ -891,11 +1198,10 @@ void enqueuePending(unsigned long code, const char *pressId) {
   snprintf(pendingQueue[tail].pressId, sizeof(pendingQueue[tail].pressId), "%s", pressId);
   pendingQueue[tail].firstAttemptMs = millis();
   pendingQueue[tail].firstAttemptEpoch = saneEpochNow();
-  pendingQueue[tail].attempts = 1;
+  pendingQueue[tail].attempts = 0;
+  pendingQueue[tail].ageKnown = true;
+  pendingQueue[tail].restores = 0;
   pendingCount++;
-  savePendingQueue();
-
-  Serial.printf("Kod %lu offline navbatga qo'shildi (navbatda %u ta).\n", code, (unsigned)pendingCount);
 }
 
 // Eng eski yozuvni navbatdan chiqaradi.
@@ -907,8 +1213,56 @@ void dequeuePending() {
   pendingCount--;
 }
 
-// Har RETRY_INTERVAL_MS'da navbatdagi ENG ESKI chaqiruvni qayta yuborishga
-// harakat qiladi — tarmoq tiklanganda navbat asta-sekin bo'shaydi.
+// Navbatning mantiqiy indeksidagi (0 == eng eski) yozuvni chiqaradi, undan
+// keyingilarni bir pog'ona oldinga suradi — tartib saqlanadi.
+void removePendingAt(size_t logicalIdx) {
+  if (logicalIdx >= pendingCount) {
+    return;
+  }
+  if (logicalIdx == 0) {
+    dequeuePending();
+    return;
+  }
+  for (size_t i = logicalIdx; i + 1 < pendingCount; i++) {
+    pendingQueue[(pendingHead + i) % PENDING_QUEUE_SIZE] = pendingQueue[(pendingHead + i + 1) % PENDING_QUEUE_SIZE];
+  }
+  pendingCount--;
+}
+
+// NVS'dan tiklangan yozuvlarning haqiqiy yoshini soat (NTP) ma'lum bo'lgach
+// hisoblaydi. Ungacha ular "shu bootda paydo bo'lgan" deb turadi — ya'ni soat
+// sinxronlanmagani uchun tashlab yuborilmaydi (avval shunday edi: boot paytida
+// NTP 15 soniyada kelmasa butun saqlangan navbat o'chirilardi).
+void resolvePendingAges(unsigned long nowMs) {
+  uint32_t nowEpoch = saneEpochNow();
+  if (nowEpoch == 0) {
+    return;
+  }
+  const uint32_t maxAgeSec = (uint32_t)(PENDING_MAX_AGE_MS / 1000);
+  for (size_t i = 0; i < pendingCount; i++) {
+    PendingCall &p = pendingQueue[(pendingHead + i) % PENDING_QUEUE_SIZE];
+    if (p.firstAttemptEpoch == 0) {
+      // Bosilganda soat yo'q edi. Yoshi sifatida yig'ilgan ishlash vaqti
+      // (firstAttemptMs shundan hisoblangan) olinadi va haqiqiy vaqtga
+      // aylantiriladi — shundan keyin bu yozuv ham oddiy, vaqti ma'lum yozuv.
+      uint32_t usedSec = (uint32_t)((nowMs - p.firstAttemptMs) / 1000UL);
+      p.firstAttemptEpoch = nowEpoch > usedSec ? nowEpoch - usedSec : nowEpoch;
+      p.ageKnown = true;
+      continue;
+    }
+    if (p.ageKnown) {
+      continue;
+    }
+    uint32_t ageSec = nowEpoch > p.firstAttemptEpoch ? nowEpoch - p.firstAttemptEpoch : 0;
+    if (ageSec > maxAgeSec) ageSec = maxAgeSec;  // *1000 toshib ketmasin; baribir eskirgan
+    // Unsigned ayirma: ageMs > nowMs bo'lsa ham `nowMs - firstAttemptMs` to'g'ri yoshni beradi.
+    p.firstAttemptMs = nowMs - (unsigned long)ageSec * 1000UL;
+    p.ageKnown = true;
+  }
+}
+
+// Har RETRY_INTERVAL_MS'da navbatdagi ENG ESKI chaqiruvlarni qayta yuborishga
+// harakat qiladi — tarmoq tiklanganda navbat bo'shaydi.
 // PENDING_MAX_AGE_MS'dan eskirgan yozuvlar ogohlantirish bilan tashlab
 // yuboriladi (juda kechikkan chaqiruv hamshira uchun foydasiz; press_id
 // tufayli yetib borgan-lekin-javobsiz qolgan retry'lar dublikat yaratmaydi).
@@ -923,16 +1277,21 @@ void processPendingQueue(unsigned long nowMs) {
   }
   lastRetryMs = nowMs;
 
-  // Eskirgan yozuvlarni tashlab yuborish.
+  resolvePendingAges(nowMs);
+
+  // Eskirgan yozuvlarni tashlab yuborish. Butun navbat ko'riladi (faqat boshi
+  // emas): tiklangan yozuvlarning yoshi keyin aniqlangani uchun eskirgani
+  // navbat o'rtasida ham bo'lishi mumkin.
   bool changed = false;
-  while (pendingCount > 0) {
-    PendingCall &oldest = pendingQueue[pendingHead];
-    if (nowMs - oldest.firstAttemptMs < (unsigned long)PENDING_MAX_AGE_MS) {
-      break;
+  for (size_t i = 0; i < pendingCount;) {
+    PendingCall &entry = pendingQueue[(pendingHead + i) % PENDING_QUEUE_SIZE];
+    if (nowMs - entry.firstAttemptMs < (unsigned long)PENDING_MAX_AGE_MS) {
+      i++;
+      continue;
     }
     Serial.printf("OGOHLANTIRISH: kod %lu %u urinishdan keyin ham yuborilmadi (%lu ms eskirdi), tashlab yuborildi.\n",
-                  oldest.code, oldest.attempts, nowMs - oldest.firstAttemptMs);
-    dequeuePending();
+                  entry.code, entry.attempts, nowMs - entry.firstAttemptMs);
+    removePendingAt(i);
     changed = true;
   }
 
@@ -947,7 +1306,7 @@ void processPendingQueue(unsigned long nowMs) {
     }
 
     PendingCall &oldest = pendingQueue[pendingHead];
-    oldest.attempts++;
+    if (oldest.attempts < 255) oldest.attempts++;
     Serial.printf("Navbatdagi chaqiruvni qayta yuborish (urinish %u): kod=%lu\n",
                   oldest.attempts, oldest.code);
 
@@ -963,6 +1322,22 @@ void processPendingQueue(unsigned long nowMs) {
     changed = true;
   }
 
+  // Yoshi soat bo'yicha hali noma'lum yozuv bo'lsa, yig'ilgan ishlash vaqti
+  // (usedSec) vaqti-vaqti bilan NVS'ga yoziladi — aks holda qayta yuklanishda
+  // hisob yo'qolib, yozuv har bootda yangidan 30 daqiqa yashardi. Faqat
+  // uzilish paytida va har 5 daqiqada bir marta: flash uchun arzimas.
+  if (!changed && nowMs - g_lastPendingSaveMs >= PENDING_UPTIME_SAVE_INTERVAL_MS) {
+    for (size_t i = 0; i < pendingCount; i++) {
+      const PendingCall &p = pendingQueue[(pendingHead + i) % PENDING_QUEUE_SIZE];
+      if (!p.ageKnown || p.firstAttemptEpoch == 0) {
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  // Faqat navbat tarkibi o'zgarganda (yoki yuqoridagi davriy holatda) yoziladi —
+  // muvaffaqiyatsiz qayta urinishlar flash'ga hech narsa yozmaydi.
   if (changed) {
     savePendingQueue();
   }
@@ -975,76 +1350,136 @@ uint32_t saneEpochNow() {
 }
 
 // Navbatni (eng eskisidan boshlab) NVS'ga bitta blob qilib yozadi. Faqat navbat
-// o'zgarganda chaqiriladi -- oddiy kunda bu hech qachon sodir bo'lmaydi, shuning
-// uchun flash eskirishi ahamiyatsiz.
+// tarkibi o'zgarganda chaqiriladi (bosilish qo'shilganda / yetkazilganda /
+// eskirganda) — qayta urinishlarda emas.
 void savePendingQueue() {
   static StoredPending buf[PENDING_QUEUE_SIZE];
+  uint32_t nowEpoch = saneEpochNow();
+  unsigned long nowMs = millis();
   for (size_t i = 0; i < pendingCount; i++) {
-    const PendingCall &p = pendingQueue[(pendingHead + i) % PENDING_QUEUE_SIZE];
+    PendingCall &p = pendingQueue[(pendingHead + i) % PENDING_QUEUE_SIZE];
+    // Bosilganda soat yo'q edi, endi bor: haqiqiy vaqtni orqaga hisoblab
+    // to'ldiramiz, shunda keyingi bootda ham yoshi ma'lum bo'ladi.
+    if (p.firstAttemptEpoch == 0 && p.ageKnown && nowEpoch != 0) {
+      uint32_t ageSec = (uint32_t)((nowMs - p.firstAttemptMs) / 1000UL);
+      p.firstAttemptEpoch = nowEpoch > ageSec ? nowEpoch - ageSec : nowEpoch;
+    }
+    memset(&buf[i], 0, sizeof(buf[i]));
     buf[i].code = (uint32_t)p.code;
     buf[i].firstAttemptEpoch = p.firstAttemptEpoch;
     memcpy(buf[i].pressId, p.pressId, sizeof(buf[i].pressId));
+    buf[i].restores = p.restores;
+    // Yoshi soat bo'yicha noma'lum yozuv uchun: shu paytgacha yig'ilgan
+    // ishlash vaqti. firstAttemptMs tiklanganda oldingi bootlar hisobini
+    // o'z ichiga olgan (loadPendingQueue), shuning uchun bu — jami qiymat.
+    if (!p.ageKnown || p.firstAttemptEpoch == 0) {
+      unsigned long usedSec = (nowMs - p.firstAttemptMs) / 1000UL;
+      buf[i].usedSec = usedSec > UINT16_MAX ? UINT16_MAX : (uint16_t)usedSec;
+    }
   }
+  g_lastPendingSaveMs = nowMs;
   Preferences prefs;
   if (!prefs.begin(PROVISION_NVS_NAMESPACE, false)) {
+    Serial.printf("XATO: NVS ochilmadi — navbat (%u ta chaqiruv) flash'ga YOZILMADI; "
+                  "qayta yuklanishda yo'qolishi mumkin.\n", (unsigned)pendingCount);
     return;
   }
   if (pendingCount == 0) {
-    prefs.remove(PENDING_NVS_KEY);
+    if (prefs.isKey(PENDING_NVS_KEY)) {
+      prefs.remove(PENDING_NVS_KEY);
+    }
   } else {
-    prefs.putBytes(PENDING_NVS_KEY, buf, pendingCount * sizeof(StoredPending));
+    size_t expected = pendingCount * sizeof(StoredPending);
+    size_t written = prefs.putBytes(PENDING_NVS_KEY, buf, expected);
+    if (written != expected) {
+      Serial.printf("XATO: navbatni NVS'ga yozib bo'lmadi (%u baytdan %u yozildi; NVS to'lganmi?) — "
+                    "%u ta chaqiruv qayta yuklanishda yo'qolishi mumkin.\n",
+                    (unsigned)expected, (unsigned)written, (unsigned)pendingCount);
+    }
   }
   prefs.end();
 }
 
-// Boot'da: oldingi ishga tushishdan qolgan, hali eskirmagan chaqiruvlarni
-// navbatga qaytaradi. Yoshini aniqlab bo'lmaydiganlari (soat o'shanda yoki hozir
-// sinxronlanmagan) tashlab yuboriladi -- yarim soatdan keyin yetib kelgan
-// chaqiruv hamshirani faqat chalg'itadi. press_id saqlangani uchun server
-// avval yetib borganlarini qayta yaratmaydi.
+// Boot'da: oldingi ishga tushishdan qolgan chaqiruvlarni navbatga qaytaradi.
+// Bu paytda soat hali sinxronlanmagan (WiFi ham ulanmagan), shuning uchun
+// yoshiga qarab HECH NARSA tashlanmaydi: yozuvlar "shu bootda paydo bo'lgan"
+// deb tiklanadi va haqiqiy yoshi NTP kelgach resolvePendingAges() ichida
+// aniqlanadi. Soat hech kelmasa ham abadiy yashab qolmaydi: ishlash vaqti
+// bootlar bo'yicha yig'iladi (usedSec), PENDING_MAX_RESTORES esa faqat
+// bosilganda ham soat yo'q bo'lgan yozuvlarga qo'llanadi. press_id saqlangani uchun server avval yetib borganlarini qayta
+// yaratmaydi.
 void loadPendingQueue() {
   static StoredPending buf[PENDING_QUEUE_SIZE];
   Preferences prefs;
-  if (!prefs.begin(PROVISION_NVS_NAMESPACE, true)) {
+  if (!prefs.begin(PROVISION_NVS_NAMESPACE, false)) {
+    Serial.println("XATO: NVS ochilmadi — saqlangan chaqiruvlar navbatini o'qib bo'lmadi.");
     return;
   }
-  size_t bytes = prefs.getBytesLength(PENDING_NVS_KEY);
   size_t n = 0;
-  if (bytes > 0 && bytes % sizeof(StoredPending) == 0 && bytes <= sizeof(buf)) {
-    n = prefs.getBytes(PENDING_NVS_KEY, buf, bytes) / sizeof(StoredPending);
+  if (prefs.isKey(PENDING_NVS_KEY)) {
+    size_t bytes = prefs.getBytesLength(PENDING_NVS_KEY);
+    if (bytes > 0 && bytes % sizeof(StoredPending) == 0 && bytes <= sizeof(buf)) {
+      n = prefs.getBytes(PENDING_NVS_KEY, buf, bytes) / sizeof(StoredPending);
+    }
+  } else if (prefs.isKey(PENDING_NVS_KEY_LEGACY)) {
+    // Eski firmware qoldirgan navbat: yangi formatga ko'chiriladi.
+    static LegacyStoredPending legacy[PENDING_QUEUE_SIZE];
+    size_t bytes = prefs.getBytesLength(PENDING_NVS_KEY_LEGACY);
+    if (bytes > 0 && bytes % sizeof(LegacyStoredPending) == 0 && bytes <= sizeof(legacy)) {
+      n = prefs.getBytes(PENDING_NVS_KEY_LEGACY, legacy, bytes) / sizeof(LegacyStoredPending);
+      for (size_t i = 0; i < n; i++) {
+        buf[i].code = legacy[i].code;
+        buf[i].firstAttemptEpoch = legacy[i].firstAttemptEpoch;
+        memcpy(buf[i].pressId, legacy[i].pressId, sizeof(buf[i].pressId));
+        buf[i].restores = 0;
+        buf[i].usedSec = 0;
+      }
+    }
+  }
+  if (prefs.isKey(PENDING_NVS_KEY_LEGACY)) {
+    prefs.remove(PENDING_NVS_KEY_LEGACY);
   }
   prefs.end();
   if (n == 0) {
     return;
   }
 
-  uint32_t nowEpoch = saneEpochNow();
   unsigned long nowMs = millis();
+  const uint32_t maxAgeSec = (uint32_t)(PENDING_MAX_AGE_MS / 1000);
   size_t restored = 0;
   for (size_t i = 0; i < n && pendingCount < PENDING_QUEUE_SIZE; i++) {
     const StoredPending &sp = buf[i];
-    if (nowEpoch == 0 || sp.firstAttemptEpoch == 0 || sp.firstAttemptEpoch > nowEpoch) {
+    // Qayta yuklanishlar soni chegarasi FAQAT bosilganda ham soat yo'q bo'lgan
+    // yozuvlarga: vaqti ma'lum yozuvning yoshi soat kelishi bilan aniq
+    // hisoblanadi, uni reboot soniga qarab tashlash — yetkazsa bo'ladigan
+    // chaqiruvni yo'qotish edi.
+    if (sp.firstAttemptEpoch == 0 && sp.restores >= PENDING_MAX_RESTORES) {
       continue;
     }
-    uint32_t ageSec = nowEpoch - sp.firstAttemptEpoch;
-    if (ageSec >= (uint32_t)(PENDING_MAX_AGE_MS / 1000)) {
+    // Oldingi bootlarda yig'ilgan ishlash vaqti allaqachon chegaradan oshgan.
+    if (sp.usedSec >= maxAgeSec) {
       continue;
     }
-    unsigned long ageMs = (unsigned long)ageSec * 1000UL;
     size_t tail = (pendingHead + pendingCount) % PENDING_QUEUE_SIZE;
     PendingCall &p = pendingQueue[tail];
     p.code = sp.code;
     memcpy(p.pressId, sp.pressId, sizeof(p.pressId));
     p.pressId[sizeof(p.pressId) - 1] = '\0';
-    // Unsigned ayirma: ageMs > nowMs bo'lsa ham `nowMs - firstAttemptMs` to'g'ri
-    // yoshni beradi (processPendingQueue shunday hisoblaydi).
-    p.firstAttemptMs = nowMs - ageMs;
+    // Yoshi oldingi bootlarda yig'ilgan ishlash vaqtidan DAVOM etadi (noldan
+    // emas): soat hech kelmasa ham yozuv jami PENDING_MAX_AGE_MS ishlagach
+    // tashlanadi. Soat ma'lum bo'lgach resolvePendingAges() haqiqiy yoshini
+    // qo'yadi. Unsigned ayirma: usedSec*1000 > nowMs bo'lsa ham
+    // `nowMs - firstAttemptMs` to'g'ri qiymat beradi.
+    p.firstAttemptMs = nowMs - (unsigned long)sp.usedSec * 1000UL;
     p.firstAttemptEpoch = sp.firstAttemptEpoch;
-    p.attempts = 1;
+    p.attempts = 0;
+    p.ageKnown = false;
+    p.restores = sp.restores < 255 ? (uint8_t)(sp.restores + 1) : 255;
     pendingCount++;
     restored++;
   }
-  Serial.printf("NVS'dan %u ta yuborilmagan chaqiruv tiklandi (%u tasi eskirgan/yoshi noma'lum).\n",
+  Serial.printf("NVS'dan %u ta yuborilmagan chaqiruv tiklandi (%u tasi tashlandi: eskirgan yoki yoshi noma'lum).\n",
                 (unsigned)restored, (unsigned)(n - restored));
+  // restores hisobini (va yangi formatni) saqlab qo'yamiz — bootda bitta yozuv.
   savePendingQueue();
 }

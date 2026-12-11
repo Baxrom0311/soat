@@ -96,6 +96,32 @@ void main() {
     expect(find.text('nurse@example.com'), findsOneWidget);
   });
 
+  testWidgets('LoginScreen clears the error as soon as a field is edited', (
+    tester,
+  ) async {
+    // On a real device the red "Email va parolni kiriting" banner stayed up
+    // while the nurse typed the very thing it was asking for, which reads as
+    // "still wrong" when it is not.
+    final api = makeApi();
+    final store = SessionStore(api);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: T.theme(),
+        home: LoginScreen(sessions: store),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await tester.tap(find.text('Tizimga Kirish'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Email va parolni kiriting'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField).first, 'hamshira@sinov.uz');
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('Email va parolni kiriting'), findsNothing);
+  });
+
   testWidgets('LoginScreen shows and selects saved accounts', (tester) async {
     final api = ApiClient(
       httpClient: MockClient(

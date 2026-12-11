@@ -9,9 +9,26 @@ from app.enums import CallStatus
 from app.models import Call, Device, Room
 
 
-def create(db: Session, clinic_id: int, *, room_id: int, device_id: int, press_id: str | None = None) -> Call:
+def create(
+    db: Session,
+    clinic_id: int,
+    *,
+    room_id: int,
+    device_id: int,
+    press_id: str | None = None,
+    room_number: str | None = None,
+    floor: int | None = None,
+) -> Call:
+    # room_number/floor are copied onto the call so its history outlives the room
+    # (migration 0014): the room can be renamed or deleted, the record cannot change.
     call = Call(
-        clinic_id=clinic_id, room_id=room_id, device_id=device_id, status=CallStatus.ACTIVE, press_id=press_id
+        clinic_id=clinic_id,
+        room_id=room_id,
+        device_id=device_id,
+        status=CallStatus.ACTIVE,
+        press_id=press_id,
+        room_number=room_number,
+        floor=floor,
     )
     db.add(call)
     db.flush()
@@ -65,13 +82,15 @@ def list_active_with_room_by_clinic(db: Session, clinic_id: int) -> list[tuple[C
 
 def list_history_with_room_device_by_clinic(
     db: Session, clinic_id: int, *, limit: int, floors: list[int] | None = None
-) -> list[tuple[Call, Room, Device | None]]:
+) -> list[tuple[Call, Room | None, Device | None]]:
     # floors filter must apply BEFORE the LIMIT (in SQL, not in Python after fetching):
     # otherwise a floor-restricted nurse's most recent floor calls could sit past the
     # clinic-wide top-`limit` rows and never show up at all.
     query = (
         select(Call, Room, Device)
-        .join(Room, Call.room_id == Room.id)
+        # outerjoin for the room too: a call whose room has since been deleted keeps
+        # room_id NULL (migration 0014) and carries its own room_number/floor instead.
+        .outerjoin(Room, Call.room_id == Room.id)
         # outerjoin, not join: a call whose receiver has since been deleted keeps its
         # device_id NULL (migration 0008), and an inner join would drop exactly those
         # rows -- quietly hiding real history from the ward that lived it.
@@ -79,7 +98,7 @@ def list_history_with_room_device_by_clinic(
         .where(Call.clinic_id == clinic_id)
     )
     if floors is not None:
-        query = query.where(Room.floor.in_(floors))
+        query = query.where(func.coalesce(Room.floor, Call.floor).in_(floors))
     rows = db.execute(query.order_by(Call.created_at.desc()).limit(limit)).all()
     return [(call, room, device) for call, room, device in rows]
 
@@ -109,6 +128,43 @@ def expire_stale_returning(db: Session, *, older_than: datetime) -> list[tuple[i
         .returning(Call.id, Call.clinic_id)
     ).all()
     return [(call_id, clinic_id) for call_id, clinic_id in rows]
+
+
+def close_active_for_room(db: Session, clinic_id: int, room_id: int) -> list[int]:
+    """Close every call still open in a room that is about to be deleted. Returns their ids.
+
+    Closed as EXPIRED, not acknowledged: nobody answered them, the room they were
+    waiting in simply stopped existing. Same single conditional UPDATE as expire_stale,
+    so a nurse acknowledging at the same instant still wins.
+    """
+    rows = db.execute(
+        update(Call)
+        .where(Call.clinic_id == clinic_id, Call.room_id == room_id, Call.status == CallStatus.ACTIVE)
+        .values(status=CallStatus.EXPIRED)
+        .returning(Call.id)
+    ).all()
+    return [call_id for (call_id,) in rows]
+
+
+def claim_realert(db: Session, call_id: int, *, previous: datetime | None, now: datetime) -> bool:
+    """Marks a call as alerted again at `now`, but only if it is still ACTIVE and nobody
+    else has alerted for it since `previous` was read. False means do not send.
+
+    The re-notify job reads its list first and sends afterwards; in between a nurse may
+    acknowledge, the patient may press again (which alerts on its own), or an overlapping
+    run may get there first. One conditional UPDATE settles all three.
+    """
+    unchanged = Call.last_alerted_at.is_(None) if previous is None else Call.last_alerted_at == previous
+    result = db.execute(
+        update(Call)
+        .where(Call.id == call_id, Call.status == CallStatus.ACTIVE, unchanged)
+        .values(last_alerted_at=now)
+    )
+    return result.rowcount == 1
+
+
+def is_active(db: Session, call_id: int) -> bool:
+    return db.scalar(select(Call.status).where(Call.id == call_id)) == CallStatus.ACTIVE
 
 
 def count_expired_by_clinic(db: Session, *, since: datetime) -> list[tuple[int, int]]:

@@ -18,6 +18,23 @@ from app.core.config import (
     JWT_EXPIRE_MINUTES,
     JWT_SECRET,
 )
+from app.core.errors import Invalid
+
+# bcrypt reads at most 72 bytes of a password. Older bcrypt releases silently dropped the
+# rest; 5.x raises ValueError instead, which reached the client as a 500 from every route
+# that sets a password.
+BCRYPT_MAX_PASSWORD_BYTES = 72
+PASSWORD_MIN_LENGTH = 8
+
+
+def validate_new_password(plain: str) -> None:
+    """The one definition of an acceptable new password, for every route that sets one.
+    Bytes, not characters, for the upper bound: that is what bcrypt counts, and Cyrillic
+    is two bytes a letter."""
+    if len(plain) < PASSWORD_MIN_LENGTH:
+        raise Invalid("Password must be at least 8 characters")
+    if len(plain.encode()) > BCRYPT_MAX_PASSWORD_BYTES:
+        raise Invalid("Password must be at most 72 bytes long")
 
 
 def hash_password(plain: str) -> str:
@@ -26,7 +43,11 @@ def hash_password(plain: str) -> str:
 
 def verify_password(plain: str, hashed: str) -> bool:
     try:
-        return bcrypt.checkpw(plain.encode(), hashed.encode())
+        # Truncated to what bcrypt has always actually compared. Without it a password
+        # longer than 72 bytes that was SET under an older bcrypt (which truncated on its
+        # own) can no longer be verified under 5.x (which refuses), locking out an
+        # account whose password never changed.
+        return bcrypt.checkpw(plain.encode()[:BCRYPT_MAX_PASSWORD_BYTES], hashed.encode())
     except ValueError:
         return False
 

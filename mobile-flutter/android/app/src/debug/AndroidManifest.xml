@@ -4,4 +4,20 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+
+    <!-- Cleartext HTTP, debug builds only.
+
+         Android 9 and later refuse plain http by default, which made it
+         impossible to point a build at a local server: the whole point of a
+         test stack is that it is not the production host and has no
+         certificate for one. The watch app has carried the same allowance for
+         the same reason (see app/src/main/AndroidManifest.xml), but there it
+         sits in the main manifest; here it is confined to src/debug, so the
+         release APK a clinic installs still refuses cleartext outright and
+         only ever speaks https to nurcecall.boos.uz.
+
+         Usage: build a debug APK and pass the base URL as a dart define, for
+         example API_BASE_URL set to http://10.0.2.2:8010 from an emulator.
+    -->
+    <application android:usesCleartextTraffic="true" />
 </manifest>

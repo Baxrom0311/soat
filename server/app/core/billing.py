@@ -189,6 +189,47 @@ def effective_price(clinic, plan, device_count: int, now: datetime | None = None
     return base
 
 
+def price_for_period(
+    clinic, plan, device_count: int, period_months: int, now: datetime | None = None
+) -> int | None:
+    """What `period_months` of service costs this clinic -- the figure a payment for
+    that many months is checked against.
+
+    effective_price answers for the clinic's CONFIGURED period only. A payment may
+    name a different one (a monthly clinic paying a quarter up front), and checking it
+    against the configured period's price rejected the correct amount and accepted the
+    wrong one.
+
+    Whole years are charged at the annual rate and the remaining months at the monthly
+    rate, each floored at its own minimum -- which is exactly list_price for 1 and for
+    12. A negotiated custom_price_amount is a price for the configured period, so it
+    scales only to whole multiples of that period; for anything else there is no
+    defined figure and None is returned (the caller then has nothing to check against,
+    same as a clinic with no plan). The promotional discount applies on top, as
+    everywhere else.
+    """
+    if period_months == clinic.billing_period_months:
+        return effective_price(clinic, plan, device_count, now)
+
+    if clinic.custom_price_amount is not None:
+        periods, remainder = divmod(period_months, clinic.billing_period_months)
+        if remainder or periods < 1:
+            return None
+        base = clinic.custom_price_amount * periods
+    elif plan is None:
+        return None
+    else:
+        years, months = divmod(period_months, ANNUAL_PERIOD_MONTHS)
+        devices = max(device_count, 0)
+        annual = max(plan.price_per_device_annual * devices, plan.min_price_annual)
+        monthly = max(plan.price_per_device_monthly * devices, plan.min_price_monthly)
+        base = annual * years + monthly * months
+
+    if is_in_discount(clinic, now):
+        return base - (base * clinic.discount_percent // 100)
+    return base
+
+
 def add_months(dt: datetime, months: int) -> datetime:
     """Add whole months without dateutil, clamping the day to the target month's length
     (e.g. Jan 31 + 1 month -> Feb 28/29)."""

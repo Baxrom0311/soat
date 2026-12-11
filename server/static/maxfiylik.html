@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Maxfiylik siyosati — NurseCall</title>
+<meta name="description" content="NurseCall hamshira chaqiruv ilovasi qanday ma'lumotlarni to'playdi, nima uchun va qancha saqlaydi." />
+<link rel="canonical" href="https://nurcecall.boos.uz/maxfiylik" />
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png" />
+<link rel="stylesheet" href="/static/legal.css" />
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <img src="/static/favicon-32.png" alt="" />
+  <a href="/">NurseCall</a>
+</header>
+
+<h1>Maxfiylik siyosati</h1>
+<p class="sub">Oxirgi tahrir: 2026-yil 10-dekabr · NurseCall mobil ilovasi (<code>uz.boos.nursecall</code>), soat ilovasi va kompyuter klienti uchun</p>
+
+<div class="card">
+  <p><strong>Qisqasi.</strong> NurseCall — bemor palatadagi tugmani bosganda hamshiraga xabar beradigan xizmat ilovasi. U reklama ko'rsatmaydi, analitika yoki kuzatuv (tracking) kutubxonalaridan foydalanmaydi, ma'lumotlarni hech kimga sotmaydi. Ilova sizning joylashuvingizni, kontaktlaringizni, kamerangizni, mikrofoningizni va qurilmadagi fayllaringizni o'qimaydi.</p>
+</div>
+
+<h2>1. Kim ma'lumotni boshqaradi</h2>
+<p>Ilova klinikaga xizmat sifatida beriladi. Hamshira va ma'mur hisoblarini <strong>klinika</strong> ochadi va o'chiradi — ya'ni bu ma'lumotlarning egasi klinikaning o'zi. NurseCall ishlab chiquvchisi klinika nomidan ma'lumotni faqat xizmat ishlashi uchun qayta ishlaydi.</p>
+<p>Shu sababli, agar siz hamshira yoki klinika xodimi bo'lsangiz, hisobingiz va undagi ma'lumot haqidagi birinchi murojaat joyi — o'z klinikangiz ma'muriyati. Quyidagi aloqa manzili orqali bizga ham murojaat qilishingiz mumkin.</p>
+
+<h2>2. Qanday ma'lumot to'planadi</h2>
+<p>Ilova faqat quyidagilarni yuboradi va serverda saqlaydi:</p>
+
+<table>
+  <tr><th>Ma'lumot</th><th>Nima uchun</th></tr>
+  <tr>
+    <td><strong>Elektron pochta va ism</strong> (xodim hisobi)</td>
+    <td>Tizimga kirish va chaqiruvni kim qabul qilganini ko'rsatish uchun. Hisobni klinika ma'muri kiritadi.</td>
+  </tr>
+  <tr>
+    <td><strong>Parol</strong></td>
+    <td>Faqat bir tomonlama kriptografik xesh (hash) ko'rinishida saqlanadi. Parolning o'zi hech qayerda, hech qachon saqlanmaydi va bizga ko'rinmaydi.</td>
+  </tr>
+  <tr>
+    <td><strong>Qurilmaning push identifikatori</strong> (Firebase Cloud Messaging token)</td>
+    <td>Ilova yopiq bo'lganda ham chaqiruv haqida xabar yuborish uchun. Bu qurilma identifikatori bo'lib, telefon raqami yoki IMEI emas.</td>
+  </tr>
+  <tr>
+    <td><strong>Chaqiruv yozuvlari</strong>: palata/xona raqami, qavat, chaqiruv vaqti, qabul qilingan vaqt va qabul qilgan xodim</td>
+    <td>Chaqiruvni hamshiraga yetkazish, takrorlanishini oldini olish va klinika uchun javob vaqti statistikasini hisoblash.</td>
+  </tr>
+  <tr>
+    <td><strong>Tizimga kirish texnik yozuvlari</strong> (vaqt, IP manzil, so'rov turi)</td>
+    <td>Xavfsizlik va nosozliklarni aniqlash. Serverning oddiy jurnali.</td>
+  </tr>
+</table>
+
+<h3>Nima to'planmaydi</h3>
+<ul>
+  <li><strong>Bemor haqidagi hech qanday ma'lumot yo'q.</strong> Tizim faqat xona raqamini biladi — bemorning ismi, tashxisi, tug'ilgan sanasi yoki boshqa tibbiy ma'lumoti ilovaga ham, serverga ham kirmaydi.</li>
+  <li>Joylashuv (GPS yoki tarmoq orqali), kontaktlar, qo'ng'iroqlar tarixi, SMS, kamera, mikrofon, qurilmadagi fayllar va fotosuratlar.</li>
+  <li>Reklama identifikatori. Ilovada reklama ham, analitika SDK'si ham yo'q.</li>
+</ul>
+
+<h2>3. Ruxsatlar nima uchun so'raladi</h2>
+<table>
+  <tr><th>Ruxsat</th><th>Nima uchun kerak</th></tr>
+  <tr><td>Bildirishnomalar</td><td>Chaqiruv kelganini ko'rsatish. Bu ilovaning asosiy vazifasi.</td></tr>
+  <tr><td>To'liq ekranli bildirishnoma<br /><code>USE_FULL_SCREEN_INTENT</code></td><td>Telefon qulflangan bo'lsa ham chaqiruvni ekranga chiqarish — xuddi kiruvchi qo'ng'iroq kabi. Hamshira telefonni qo'lida ushlab turmaydi.</td></tr>
+  <tr><td>Fonda ishlash xizmati<br /><code>FOREGROUND_SERVICE</code></td><td>Chaqiruv qabul qilinmaguncha ogohlantirish ovozi to'xtamasligi uchun. Xizmat ishlayotganda doimiy bildirishnoma ko'rinib turadi.</td></tr>
+  <tr><td>Tebranish va ekranni yoqish</td><td>Ovoz o'chirilgan telefonda ham signalni sezdirish.</td></tr>
+  <tr><td>"Bezovta qilmang" rejimiga kirish<br /><code>ACCESS_NOTIFICATION_POLICY</code></td><td>Sukunat rejimida ham shoshilinch chaqiruv eshitilishi uchun. Bu ruxsat majburiy emas — ilova uni foydalanuvchidan alohida so'raydi va berilmasa ham ishlashda davom etadi.</td></tr>
+</table>
+
+<h2>4. Ma'lumot kimga uzatiladi</h2>
+<p>Ma'lumot sotilmaydi va reklama maqsadida uzatilmaydi. U faqat xizmat ishlashi uchun zarur bo'lgan quyidagi uchinchi tomonlarga tegadi:</p>
+<ul>
+  <li><strong>Google (Firebase Cloud Messaging)</strong> — telefonga bildirishnoma yetkazish uchun. Google qurilmaning push tokeni va bildirishnoma matnini (odatda xona raqami) qabul qiladi. Google'ning maxfiylik siyosati: <a href="https://policies.google.com/privacy" rel="noopener">policies.google.com/privacy</a>.</li>
+  <li><strong>Server hosting provayderi</strong> — ma'lumot saqlanadigan serverni ta'minlaydi. Provayder ma'lumotdan o'z maqsadida foydalanmaydi.</li>
+</ul>
+<p>Qonun talab qilgan hollarda (sud yoki vakolatli organning rasmiy so'rovi) ma'lumot oshkor qilinishi mumkin.</p>
+
+<h2>5. Xavfsizlik</h2>
+<ul>
+  <li>Ilova va server o'rtasidagi barcha aloqa HTTPS/TLS orqali shifrlangan.</li>
+  <li>Parollar bir tomonlama xesh bilan saqlanadi.</li>
+  <li>Kirish seansi qurilmada operatsion tizimning shifrlangan ombori orqali saqlanadi (Android Keystore, iOS Keychain, Windows/Linux/macOS tizim ombori).</li>
+  <li>Har bir klinika faqat o'z ma'lumotini ko'radi; bu serverda har bir so'rov darajasida tekshiriladi.</li>
+</ul>
+<p>Hech bir tizim mutlaq xavfsiz emas, lekin ma'lumot sizib chiqqani aniqlansa, ta'sirlangan klinikalarni xabardor qilamiz.</p>
+
+<h2>6. Qancha vaqt saqlanadi</h2>
+<ul>
+  <li><strong>Xodim hisobi</strong> — klinika uni o'chirmaguncha yoki klinika xizmatdan voz kechmaguncha.</li>
+  <li><strong>Push tokeni</strong> — hisobdan chiqilganda yoki ilova o'chirilganda yaroqsiz bo'ladi va serverdan olib tashlanadi.</li>
+  <li><strong>Chaqiruv yozuvlari</strong> — statistika uchun saqlanadi; ularda bemor haqida ma'lumot yo'q.</li>
+  <li><strong>Server jurnallari</strong> — qisqa muddat, nosozliklarni aniqlash uchun.</li>
+</ul>
+
+<h2>7. Ma'lumotni o'chirish</h2>
+<p>Hisobingizni va unga bog'liq ma'lumotni o'chirishni so'rashingiz mumkin. Qanday qilish kerakligi alohida sahifada yozilgan:
+<a href="/malumotlarni-ochirish">Ma'lumotlarni o'chirish</a>.</p>
+
+<h2>8. Bolalar</h2>
+<p>Ilova bolalar uchun mo'ljallanmagan. U klinika xodimlari — ishga qabul qilingan hamshira va ma'murlar uchun kasbiy vosita. Hisoblarni faqat klinika ochadi; ilovada ro'yxatdan o'tish imkoni yo'q.</p>
+
+<h2>9. O'zgarishlar</h2>
+<p>Bu siyosat o'zgarsa, sahifaning yuqorisidagi "Oxirgi tahrir" sanasi yangilanadi. Jiddiy o'zgarishlar bo'lsa, klinikalarga alohida xabar beramiz.</p>
+
+<h2>10. Aloqa</h2>
+<div class="todo">
+  <strong>Diqqat — bu yerga haqiqiy aloqa ma'lumotlari qo'yilishi kerak.</strong>
+  Hozir landing sahifasidagi qiymatlar turibdi va ularning kamida bittasi namuna (<code>+998 90 123 45 67</code>).
+  Google Play maxfiylik siyosatidagi elektron pochtaga xat yuborib tekshiradi, javob kelmasa ilovani qaytaradi —
+  shuning uchun bu manzil ishlayotgan bo'lishi shart.
+</div>
+<p>
+  Elektron pochta: <a href="mailto:info@nursecall.uz">info@nursecall.uz</a><br />
+  Telefon: <a href="tel:+998712004488">+998 (71) 200-44-88</a><br />
+  Veb-sayt: <a href="https://nurcecall.boos.uz/">nurcecall.boos.uz</a>
+</p>
+
+<footer class="btm">
+  <a href="/">← Bosh sahifa</a> &nbsp;·&nbsp; <a href="/malumotlarni-ochirish">Ma'lumotlarni o'chirish</a>
+</footer>
+
+</div>
+</body>
+</html>

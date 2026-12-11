@@ -18,4 +18,10 @@
     <ProjectReference Include="..\NurseCall.Core\NurseCall.Core.csproj" />
   </ItemGroup>
 
+  <!-- CallsFeedTests drives the feed through a fake HttpMessageHandler; like
+       NurseCall.Core.csproj, net48 needs System.Net.Http named explicitly. -->
+  <ItemGroup>
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+
 </Project>

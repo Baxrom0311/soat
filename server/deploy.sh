@@ -11,9 +11,15 @@
 #   1. refuses to run with uncommitted changes or a red test suite
 #   2. snapshots the live code and the database
 #   3. rsyncs the new code
-#   4. runs migrations
-#   5. restarts and health-checks
-#   6. on any failure after step 3, puts the old code back and restarts
+#   4. installs the pinned dependencies (requirements.lock) into the server's venv
+#   5. runs migrations
+#   6. restarts and health-checks
+#   7. on any failure after step 3, puts the old code back and restarts
+#
+# Step 4 is the one thing a rollback does not undo: the venv is not snapshotted, so a
+# rolled-back release runs the old code against the newly installed packages. That is
+# the right way round -- the lock only ever moves forward with the code that needs it --
+# but it is why the lock must stay installable on the server's Python.
 #
 #   ./server/deploy.sh              # the whole thing
 #   ./server/deploy.sh --dry-run    # show what would be copied, change nothing
@@ -169,10 +175,14 @@ say "static/ dagi versiyalangan fayllar"
   | rsync -rc --files-from=- -e "ssh -i $SSH_KEY" \
       "$REPO_ROOT/server/static/" "$HOST:$REMOTE_DIR/static/"
 
-say "Migratsiya va qayta ishga tushirish"
+say "Kutubxonalar, migratsiya va qayta ishga tushirish"
 if ! "${SSH[@]}" bash -se <<REMOTE
 set -euo pipefail
 cd "$REMOTE_DIR"
+# Before this step existed a release that added a dependency only worked if somebody
+# had remembered to pip install it on the server by hand. Pinned to the lock, so the
+# server runs what the tests ran; a no-op (a few seconds) when nothing changed.
+.venv/bin/python -m pip install --quiet --disable-pip-version-check -r requirements.lock
 .venv/bin/alembic upgrade head
 systemctl restart nursecall-api
 REMOTE

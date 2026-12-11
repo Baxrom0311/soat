@@ -33,10 +33,12 @@ def create(
     return payment
 
 
-def get_by_idempotency_key(db: Session, clinic_id: int, idempotency_key: str) -> Payment | None:
-    return db.scalar(
-        select(Payment).where(Payment.clinic_id == clinic_id, Payment.idempotency_key == idempotency_key)
-    )
+def get_by_idempotency_key(db: Session, idempotency_key: str) -> Payment | None:
+    """Looked up by the key alone, because that is what the unique index is on. The
+    lookup used to be scoped to a clinic while the constraint was global: a key reused
+    for a second clinic was "not found" here and then refused by the database, which
+    surfaced as a 500. The caller decides what a hit on ANOTHER clinic's payment means."""
+    return db.scalar(select(Payment).where(Payment.idempotency_key == idempotency_key))
 
 
 def list_by_clinic(db: Session, clinic_id: int, *, limit: int = 100) -> list[Payment]:

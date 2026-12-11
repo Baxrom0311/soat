@@ -5,11 +5,14 @@ Kept apart from app.main so the app factory reads as a list of what is wired in,
 the API can be reasoned about without scrolling past file serving.
 """
 
+import re
 from pathlib import Path
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+from app.core.config import PUBLIC_HOST
 
 STATIC_DIR = Path(__file__).resolve().parents[2] / "static"
 DASHBOARD_DIR = Path(__file__).resolve().parents[2] / "dashboard"
@@ -24,13 +27,29 @@ DASHBOARD_DIR = Path(__file__).resolve().parents[2] / "dashboard"
 router = APIRouter()
 
 
+class DashboardStaticFiles(StaticFiles):
+    """The dashboard build directory, with the SPA's security headers on any HTML in it.
+
+    The build's index.html is reachable here as /dashboard-static/index.html as well as
+    through the SPA routes below. Served by plain StaticFiles it came back with no
+    Content-Security-Policy at all -- the same page, the same token in localStorage,
+    minus the one header that protects it. JS/CSS/images are left exactly as they were.
+    """
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.headers.get("content-type", "").startswith("text/html"):
+            _apply_dashboard_headers(response, _host_from_scope(scope))
+        return response
+
+
 def mount_static(app: FastAPI) -> None:
     for path in (STATIC_DIR, DASHBOARD_DIR):
         path.mkdir(parents=True, exist_ok=True)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     # JS/CSS bundle o'z mustaqil yo'lida — qaysi SPA route orqali ochilishidan qat'i
     # nazar (/login, /app, /admin barchasi shu bitta bundle'ni yuklaydi).
-    app.mount("/dashboard-static", StaticFiles(directory=DASHBOARD_DIR), name="dashboard-assets")
+    app.mount("/dashboard-static", DashboardStaticFiles(directory=DASHBOARD_DIR), name="dashboard-assets")
 
 
 @router.api_route("/", methods=["GET", "HEAD"])
@@ -43,6 +62,33 @@ def landing():
 @router.api_route("/nurse_pic.png", methods=["GET", "HEAD"])
 def serve_nurse_pic():
     return FileResponse(STATIC_DIR / "nurse_pic.png")
+
+
+# Google Play will not accept an app without a reachable privacy policy, and an app
+# that has accounts also needs a data-deletion page. Both must answer without a
+# login -- a reviewer fetches them anonymously, and a 404 or a redirect to the
+# dashboard is enough to have the submission rejected. They are served from here
+# rather than left as /static/*.html so the URLs stay stable even if the files move.
+@router.api_route("/maxfiylik", methods=["GET", "HEAD"])
+def privacy_policy():
+    return _legal_page("maxfiylik.html")
+
+
+@router.api_route("/malumotlarni-ochirish", methods=["GET", "HEAD"])
+def data_deletion():
+    return _legal_page("malumotlarni-ochirish.html")
+
+
+def _legal_page(filename: str) -> FileResponse | JSONResponse:
+    path = STATIC_DIR / filename
+    if not path.exists():
+        return JSONResponse(status_code=404, content={"detail": "Sahifa topilmadi"})
+    response = FileResponse(path, media_type="text/html; charset=utf-8")
+    # Short, not no-store: these pages change rarely, but when a contact address or
+    # a retention period is corrected it has to be the new text that a reviewer and
+    # a nurse see, not yesterday's cached copy.
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return response
 
 
 @router.api_route("/download/app", methods=["GET", "HEAD"], include_in_schema=False)
@@ -94,29 +140,64 @@ def download_watch_app():
 # from sending what it read anywhere but this origin. Inline <script> is forbidden
 # (the theme bootstrap lives in theme-init.js for that reason); inline style stays
 # allowed because React's style={...} props are inline styles.
-DASHBOARD_CSP = "; ".join(
-    [
-        "default-src 'self'",
-        "script-src 'self'",
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-        "font-src 'self' https://fonts.gstatic.com",
-        "img-src 'self' data: blob:",
-        # 'self' covers same-origin ws/wss in current browsers; wss: keeps older Safari working.
-        "connect-src 'self' wss:",
-        "object-src 'none'",
-        "base-uri 'self'",
-        "frame-ancestors 'none'",
-        "form-action 'self'",
-    ]
-)
+# A hostname with an optional port, and nothing else. The value comes from a request
+# header and ends up inside a response header, so anything that is not plainly a host
+# is dropped rather than echoed.
+_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$")
 
 
-def _serve_dashboard() -> FileResponse:
-    response = FileResponse(DASHBOARD_DIR / "index.html")
+def dashboard_csp(host: str | None = None) -> str:
+    """The policy for a dashboard page served on `host`.
+
+    connect-src used to end in a bare `wss:`, i.e. a websocket to ANY host -- which is
+    precisely the exfiltration channel the rest of this policy exists to close. 'self'
+    covers same-origin ws/wss in current browsers; older Safari does not treat wss as
+    same-origin with https, so this origin's own wss:// endpoint is named explicitly
+    instead of allowing every one.
+    """
+    connect = "connect-src 'self'"
+    if host and _HOST_RE.match(host):
+        connect += f" wss://{host}"
+    return "; ".join(
+        [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+            "font-src 'self' https://fonts.gstatic.com",
+            "img-src 'self' data: blob:",
+            connect,
+            "object-src 'none'",
+            "base-uri 'self'",
+            "frame-ancestors 'none'",
+            "form-action 'self'",
+        ]
+    )
+
+
+# The policy without a host, for anything that wants to read it as a constant.
+DASHBOARD_CSP = dashboard_csp()
+
+
+def _host_from_scope(scope) -> str | None:
+    """PUBLIC_HOST when configured, otherwise the request's own Host header."""
+    if PUBLIC_HOST:
+        return PUBLIC_HOST
+    for name, value in scope.get("headers", []):
+        if name == b"host":
+            return value.decode("latin-1")
+    return None
+
+
+def _apply_dashboard_headers(response, host: str | None) -> None:
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Content-Security-Policy"] = DASHBOARD_CSP
+    response.headers["Content-Security-Policy"] = dashboard_csp(host)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
+
+
+def _serve_dashboard(request: Request) -> FileResponse:
+    response = FileResponse(DASHBOARD_DIR / "index.html")
+    _apply_dashboard_headers(response, _host_from_scope(request.scope))
     return response
 
 

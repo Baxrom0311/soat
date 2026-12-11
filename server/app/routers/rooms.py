@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.orm import Session
 
 from app.core.deps import CurrentUser, get_clinic_user, get_db, require_admin
@@ -35,9 +35,10 @@ def update_room(
 
 
 @router.delete("/{room_id}", status_code=204)
-def delete_room(
+async def delete_room(
     room_id: int,
+    background_tasks: BackgroundTasks,
     user: CurrentUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    room_service.delete_room(db, user.clinic_id, room_id)
+    await room_service.delete_room(db, user.clinic_id, room_id, background_tasks=background_tasks)

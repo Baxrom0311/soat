@@ -2,19 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from '../../api/client';
 import type { AdminClinic, AdminDevice, DiscoveredDevice } from '../../api/types';
+import { DEVICE_ID_HINT, DEVICE_ID_MAX_LENGTH, DEVICE_ID_PATTERN, isValidDeviceId } from '../../lib/deviceId';
 import { CopyIcon, PlusIcon, WarningIcon } from '../Icons';
 import { ColumnPicker, useColumnVisibility, type ColumnDef } from '../common/ColumnPicker';
+import { fmtDateTime } from '../../lib/format';
 
 
-function fmtTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
+const fmtTime = fmtDateTime;
 
 function relTime(iso: string): string {
   const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -213,6 +207,10 @@ function ClaimRow({
     if (!clinicId && clinics[0]) setClinicId(String(clinics[0].id));
   }, [clinics, clinicId]);
 
+  // Optional, but if given it must satisfy the server's device_id rule. This row is not
+  // a <form>, so the browser's own pattern check never runs for it.
+  const nameOk = deviceId.trim() === '' || isValidDeviceId(deviceId.trim());
+
   async function claim() {
     setError('');
     setBusy(true);
@@ -258,7 +256,8 @@ function ClaimRow({
               type="text"
               className="table-input"
               style={{ width: 140 }}
-              maxLength={29}
+              maxLength={DEVICE_ID_MAX_LENGTH}
+              title={DEVICE_ID_HINT}
               placeholder="Nomi (ixtiyoriy)"
               value={deviceId}
               onChange={(e) => setDeviceId(e.target.value)}
@@ -278,12 +277,13 @@ function ClaimRow({
             <button
               className="btn btn-primary btn-sm"
               onClick={claim}
-              disabled={busy || !clinicId || !/^[0-9a-fA-F]{12}$/.test(pairingCode)}
+              disabled={busy || !clinicId || !nameOk || !/^[0-9a-fA-F]{12}$/.test(pairingCode.trim())}
               type="button"
             >
               {busy ? '...' : "Klinikaga biriktirish"}
             </button>
           </div>
+          {!nameOk && <p className="form-error">{DEVICE_ID_HINT}</p>}
           {error && <p className="form-error">{error}</p>}
         </td>
       )}
@@ -512,6 +512,9 @@ export function AdminDevicesTab() {
             type="text"
             placeholder="device_id (masalan floor2-esp32-01)"
             required
+            maxLength={DEVICE_ID_MAX_LENGTH}
+            pattern={DEVICE_ID_PATTERN}
+            title={DEVICE_ID_HINT}
             value={deviceId}
             onChange={(e) => setDeviceId(e.target.value)}
           />

@@ -3,15 +3,19 @@ import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const getActiveCalls = vi.fn();
+const ackCallApi = vi.fn();
+const verifySession = vi.fn();
+const triggerUnauthorized = vi.fn();
 vi.mock('../api/client', () => ({
   api: {
     getActiveCalls: () => getActiveCalls(),
     getCallHistory: vi.fn(async () => []),
     getUnassignedSignals: vi.fn(async () => []),
-    ackCall: vi.fn(async () => ({})),
+    ackCall: (id: number) => ackCallApi(id),
   },
   triggerBlocked: vi.fn(),
-  triggerUnauthorized: vi.fn(),
+  triggerUnauthorized: () => triggerUnauthorized(),
+  verifySession: () => verifySession(),
   wsProtocols: (t: string) => ['bearer', t],
   wsUrl: () => 'ws://test/ws/calls',
 }));
@@ -48,10 +52,10 @@ class FakeSocket {
   }
 }
 
-const call = (id: number) => ({
+const call = (id: number, floor = 1) => ({
   call_id: id,
   room_number: `${100 + id}`,
-  floor: 1,
+  floor,
   created_at: new Date().toISOString(),
 });
 
@@ -67,6 +71,9 @@ beforeEach(() => {
   FakeSocket.all = [];
   vi.stubGlobal('WebSocket', FakeSocket);
   getActiveCalls.mockReset().mockResolvedValue([]);
+  ackCallApi.mockReset().mockResolvedValue({});
+  verifySession.mockReset().mockResolvedValue('valid');
+  triggerUnauthorized.mockReset();
   playAlert.mockClear();
 });
 
@@ -113,7 +120,7 @@ describe('useCallsFeed', () => {
     unmount();
   });
 
-  test('reconnects with growing delays and resets after a successful open', async () => {
+  test('reconnects with growing delays and resets once a socket has proved itself', async () => {
     renderHook(() => useCallsFeed('tok'));
     await flush();
     expect(FakeSocket.all).toHaveLength(1);
@@ -130,11 +137,23 @@ describe('useCallsFeed', () => {
     act(() => vi.advanceTimersByTime(1));
     expect(FakeSocket.all).toHaveLength(3); // after 4s
 
+    // The server accepts a socket before it can refuse it, so an open that is
+    // dropped straight away is not a recovery: the delay keeps growing.
     act(() => FakeSocket.all[2].open());
     await flush();
     act(() => FakeSocket.all[2].drop());
+    act(() => vi.advanceTimersByTime(7999));
+    expect(FakeSocket.all).toHaveLength(3);
+    act(() => vi.advanceTimersByTime(1));
+    expect(FakeSocket.all).toHaveLength(4); // after 8s
+
+    // One that stays up has: back to the base delay.
+    act(() => FakeSocket.all[3].open());
+    await flush();
+    act(() => vi.advanceTimersByTime(10000));
+    act(() => FakeSocket.all[3].drop());
     act(() => vi.advanceTimersByTime(2000));
-    expect(FakeSocket.all).toHaveLength(4); // back to 2s
+    expect(FakeSocket.all).toHaveLength(5); // back to 2s
   });
 
   test('polls slowly while the socket is live and fast while it is down', async () => {
@@ -163,5 +182,139 @@ describe('useCallsFeed', () => {
     act(() => vi.advanceTimersByTime(5000));
     await flush();
     expect(playAlert).toHaveBeenCalledTimes(1);
+  });
+  test('a 4401 close is confirmed over REST before the session is dropped', async () => {
+    // The server could not be reached / still accepts the token: keep the session.
+    verifySession.mockResolvedValue('unknown');
+    renderHook(() => useCallsFeed('tok'));
+    await flush();
+    act(() => FakeSocket.all[0].drop(4401));
+    await flush();
+    expect(verifySession).toHaveBeenCalledTimes(1);
+    expect(triggerUnauthorized).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(2000));
+    expect(FakeSocket.all).toHaveLength(2); // reconnected with backoff instead
+
+    // Only an actual 401 from the API logs out, and then nothing reconnects.
+    verifySession.mockResolvedValue('invalid');
+    act(() => FakeSocket.all[1].drop(4401));
+    await flush();
+    expect(triggerUnauthorized).toHaveBeenCalledTimes(1);
+    act(() => vi.advanceTimersByTime(60000));
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  test('a 4503 close ("could not verify right now") keeps the session and reconnects', async () => {
+    renderHook(() => useCallsFeed('tok'));
+    await flush();
+    act(() => FakeSocket.all[0].drop(4503));
+    await flush();
+    expect(verifySession).not.toHaveBeenCalled();
+    expect(triggerUnauthorized).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(2000));
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  test('with a floor filter, calls on other floors neither beep nor count in the title', async () => {
+    const { result } = renderHook(() => useCallsFeed('tok', false, '', 2));
+    await flush();
+    const ws = FakeSocket.all.at(-1)!;
+
+    act(() => ws.send({ type: 'new_call', call: call(1, 3) }));
+    expect(playAlert).not.toHaveBeenCalled();
+    expect(document.title).toBe('NurseCall — Bemor chaqiruv paneli');
+    expect(result.current.activeCalls.has(1)).toBe(true); // the feed itself stays whole
+
+    // ...and the repeat alarm stays quiet for it too.
+    act(() => vi.advanceTimersByTime(20000));
+    expect(playAlert).not.toHaveBeenCalled();
+
+    act(() => ws.send({ type: 'new_call', call: call(2, 2) }));
+    expect(playAlert).toHaveBeenCalledTimes(1);
+    expect(document.title).toBe('(1) Chaqiruv — NurseCall');
+  });
+
+  test('with a floor filter, a call only the poll sees beeps only for that floor', async () => {
+    renderHook(() => useCallsFeed('tok', false, '', 2));
+    await flush();
+    getActiveCalls.mockResolvedValue([call(7, 3)]);
+    act(() => vi.advanceTimersByTime(5000));
+    await flush();
+    expect(playAlert).not.toHaveBeenCalled();
+    getActiveCalls.mockResolvedValue([call(7, 3), call(8, 2)]);
+    act(() => vi.advanceTimersByTime(5000));
+    await flush();
+    expect(playAlert).toHaveBeenCalledTimes(1);
+  });
+
+  test('repeated poll failures show as disconnected even while the socket looks open', async () => {
+    const { result } = renderHook(() => useCallsFeed('tok'));
+    await flush();
+    act(() => FakeSocket.all[0].open());
+    await flush();
+    expect(result.current.connStatus).toBe('live');
+
+    getActiveCalls.mockRejectedValue(new Error('network'));
+    act(() => vi.advanceTimersByTime(15000));
+    await flush();
+    expect(result.current.connStatus).toBe('live'); // one failure is a blip
+    act(() => vi.advanceTimersByTime(15000));
+    await flush();
+    expect(result.current.connStatus).toBe('disconnected');
+
+    // The first poll that gets through puts it back.
+    getActiveCalls.mockResolvedValue([]);
+    act(() => vi.advanceTimersByTime(5000));
+    await flush();
+    expect(result.current.connStatus).toBe('live');
+  });
+
+  test('acknowledging a call somebody else already took (409) removes the card', async () => {
+    const { result } = renderHook(() => useCallsFeed('tok'));
+    await flush();
+    const ws = FakeSocket.all.at(-1)!;
+    act(() => ws.send({ type: 'new_call', call: call(1) }));
+    ackCallApi.mockRejectedValue(Object.assign(new Error('Call already acknowledged'), { status: 409 }));
+    await act(async () => {
+      await result.current.ackCall(1);
+    });
+    expect(result.current.activeCalls.has(1)).toBe(false);
+  });
+
+  test('any other acknowledge failure is reported and the card stays', async () => {
+    const { result } = renderHook(() => useCallsFeed('tok'));
+    await flush();
+    const ws = FakeSocket.all.at(-1)!;
+    act(() => ws.send({ type: 'new_call', call: call(1) }));
+    ackCallApi.mockRejectedValue(new TypeError('Failed to fetch'));
+    let failed = false;
+    await act(async () => {
+      await result.current.ackCall(1).catch(() => {
+        failed = true;
+      });
+    });
+    expect(failed).toBe(true);
+    expect(result.current.activeCalls.has(1)).toBe(true);
+  });
+
+  test('unassigned-signal broadcasts are kept for an admin and dropped for a nurse', async () => {
+    const signal = {
+      id: 1,
+      ev1527_code: 123456,
+      device_id: 'esp-1',
+      first_seen_at: new Date().toISOString(),
+      last_seen_at: new Date().toISOString(),
+      seen_count: 1,
+    };
+    const nurse = renderHook(() => useCallsFeed('tok', false, 'nurse'));
+    await flush();
+    act(() => FakeSocket.all.at(-1)!.send({ type: 'unassigned_signal', signal }));
+    expect(nurse.result.current.unassignedSignals).toHaveLength(0);
+    nurse.unmount();
+
+    const admin = renderHook(() => useCallsFeed('tok', false, 'admin'));
+    await flush();
+    act(() => FakeSocket.all.at(-1)!.send({ type: 'unassigned_signal', signal }));
+    expect(admin.result.current.unassignedSignals).toHaveLength(1);
   });
 });

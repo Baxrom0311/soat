@@ -52,6 +52,10 @@ os.environ.setdefault("JWT_SECRET", "test-secret-not-a-real-one")
 os.environ["FCM_SERVICE_ACCOUNT_FILE"] = ""
 os.environ["NTFY_TOPIC_URL"] = ""
 os.environ["TELEGRAM_BOT_TOKEN"] = ""
+# Every test signs in from the same address ("testclient"), dozens of times a minute, so
+# the per-address login ceiling would throttle the suite itself. The tests that are about
+# that ceiling install a small limiter of their own.
+os.environ["LOGIN_IP_RATE_LIMIT_MAX"] = "100000"
 # Exercise the same schema path as deployment, before importing the app.
 subprocess.run(
     [sys.executable, "-m", "alembic", "upgrade", "head"],

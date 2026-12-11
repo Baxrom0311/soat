@@ -29,6 +29,7 @@ limiter in this codebase want opposite failure modes:
     having no limiter for that key at all.
 """
 
+import threading
 import time
 from collections import OrderedDict, deque
 
@@ -52,6 +53,12 @@ class SlidingWindowLimiter:
         self.max_keys = max_keys
         self.protect_limited = protect_limited
         self._events: OrderedDict[str, deque[float]] = OrderedDict()
+        # Every caller is a sync route or a run_in_threadpool body, i.e. a worker thread,
+        # and check() is a read-modify-write across several statements. Unlocked, two
+        # requests on one key (a clinic's receivers share a NAT address) could both see
+        # one expired entry and both pop it -- IndexError, a 500 on a button press -- and
+        # a full table could be iterated by one thread while another changed it.
+        self._lock = threading.Lock()
 
     def _is_over_budget(self, window: deque[float], now: float) -> bool:
         live = sum(1 for t in window if now - t <= self.window_seconds)
@@ -84,6 +91,19 @@ class SlidingWindowLimiter:
         False (without recording anything) if it is not -- a rejected call doesn't
         count against the caller, so retrying once older events age out of the
         window succeeds without needing to "wait out" its own rejected attempts."""
+        with self._lock:
+            return self._check(key)
+
+    def is_limited(self, key: str) -> bool:
+        """Whether `key` is over budget right now, without recording anything. For a
+        limiter that counts only some outcomes (failed logins): ask first, and call
+        check() afterwards only for the outcomes that count."""
+        now = time.monotonic()
+        with self._lock:
+            window = self._events.get(key)
+            return window is not None and self._is_over_budget(window, now)
+
+    def _check(self, key: str) -> bool:
         now = time.monotonic()
         window = self._events.get(key)
 
@@ -113,4 +133,5 @@ class SlidingWindowLimiter:
 
     def tracked_keys(self) -> int:
         """For observability/tests -- proves the table stays bounded."""
-        return len(self._events)
+        with self._lock:
+            return len(self._events)

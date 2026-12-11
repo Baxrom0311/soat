@@ -3,10 +3,16 @@ accounts are provisioned by the superadmin via /api/v1/admin."""
 
 from sqlalchemy.orm import Session
 
+from app.core.config import (
+    LOGIN_ACCOUNT_MAX_FAILURES,
+    LOGIN_ACCOUNT_WINDOW_SECONDS,
+    LOGIN_IP_RATE_LIMIT_MAX,
+    LOGIN_IP_RATE_LIMIT_WINDOW_SECONDS,
+)
 from app.core.deps import CurrentUser
-from app.core.errors import Forbidden, Invalid, RateLimited, Unauthorized
+from app.core.errors import Forbidden, RateLimited, Unauthorized
 from app.core.rate_limit import SlidingWindowLimiter
-from app.core.security import create_access_token, hash_password, verify_password
+from app.core.security import create_access_token, hash_password, validate_new_password, verify_password
 from app.enums import SubscriptionStatus
 from app.repositories import clinic_repo, staff_repo
 from app.schemas.auth import LoginOut
@@ -22,11 +28,34 @@ LOGIN_MAX_ATTEMPTS = 5
 LOGIN_WINDOW_SECONDS = 60
 _login_limiter = SlidingWindowLimiter(max_events=LOGIN_MAX_ATTEMPTS, window_seconds=LOGIN_WINDOW_SECONDS)
 
+# The ip+email key above is not enough on its own, in either direction (see the
+# LOGIN_* notes in core.config):
+#   - per address, every attempt: one address walking through many emails never repeated
+#     a key, so it was never limited at all, and each attempt is a full bcrypt;
+#   - per account, failures only: many addresses each got a fresh budget against the
+#     same account. Counting failures only means signing in correctly never contributes,
+#     so the cost of this cap is that somebody who knows an email can hold that one
+#     account's LOGIN shut for the window -- sessions already open are untouched, and
+#     alerting does not depend on logging in again.
+_login_ip_limiter = SlidingWindowLimiter(
+    max_events=LOGIN_IP_RATE_LIMIT_MAX, window_seconds=LOGIN_IP_RATE_LIMIT_WINDOW_SECONDS
+)
+_login_account_limiter = SlidingWindowLimiter(
+    max_events=LOGIN_ACCOUNT_MAX_FAILURES, window_seconds=LOGIN_ACCOUNT_WINDOW_SECONDS
+)
+
+_TOO_MANY = "Too many login attempts, try again later"
+
 
 def _check_login_rate(client_ip: str, email: str) -> None:
+    """All three run BEFORE the password hash: a refused attempt must cost nothing."""
+    if not _login_ip_limiter.check(client_ip):
+        raise RateLimited(_TOO_MANY)
+    if _login_account_limiter.is_limited(email.strip().lower()):
+        raise RateLimited(_TOO_MANY)
     key = f"{client_ip}:{email.lower()}"
     if not _login_limiter.check(key):
-        raise RateLimited("Too many login attempts, try again later")
+        raise RateLimited(_TOO_MANY)
 
 
 def login(db: Session, *, email: str, password: str, client_ip: str = "unknown") -> LoginOut:
@@ -35,6 +64,9 @@ def login(db: Session, *, email: str, password: str, client_ip: str = "unknown")
     staff = staff_repo.get_by_email(db, email)
     password_ok = verify_password(password, staff.password_hash if staff else _DUMMY_HASH)
     if staff is None or not password_ok:
+        # Recorded for unknown emails too, so the limiter answers the same way whether
+        # or not the account exists.
+        _login_account_limiter.check(email.strip().lower())
         raise Unauthorized("Invalid email or password")
 
     # Suspended clinics can't log in at all; superadmin (clinic_id NULL) is never blocked.
@@ -79,8 +111,7 @@ def change_own_password(db: Session, *, staff_id: int, current_password: str, ne
     staff = staff_repo.get_by_id(db, staff_id)
     if staff is None or not verify_password(current_password, staff.password_hash):
         raise Unauthorized("Current password is incorrect")
-    if len(new_password) < 8:
-        raise Invalid("Password must be at least 8 characters")
+    validate_new_password(new_password)
     staff.password_hash = hash_password(new_password)
     revoke_staff_sessions(db, staff.id)
     db.commit()

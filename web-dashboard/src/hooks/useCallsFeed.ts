@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, triggerBlocked, triggerUnauthorized, wsProtocols, wsUrl } from '../api/client';
+import { api, triggerBlocked, triggerUnauthorized, verifySession, wsProtocols, wsUrl } from '../api/client';
 import type { ActiveCall, HistoryCall, UnassignedSignal, WsMessage, WsUnassignedSignal } from '../api/types';
 import { isAudioBlocked, playAlert, playConfirmation, subscribe as subscribeAudio, unlockAudio } from '../lib/alarm';
 
@@ -23,6 +23,18 @@ const BASE_TITLE = 'NurseCall — Bemor chaqiruv paneli';
 const REPEAT_MS = 20000;
 const WS_CLOSE_UNAUTHORIZED = 4401;
 const WS_CLOSE_SUSPENDED = 4402;
+/** "Could not verify you right now" -- a server-side failure (database blip, pool
+ *  exhausted), NOT a verdict on the token. Handled like any other drop: reconnect with
+ *  backoff and keep the session. Named so nobody later folds it into 4401. */
+export const WS_CLOSE_UNVERIFIED = 4503;
+/** Consecutive failed active-call polls before the indicator stops claiming to be
+ *  connected. One failure is a blip; two in a row means the board may be stale. */
+const POLL_FAILURES_BEFORE_STALE = 2;
+
+function httpStatusOf(err: unknown): number | null {
+  const status = (err as { status?: unknown } | null)?.status;
+  return typeof status === 'number' ? status : null;
+}
 
 /** WS sends ev1527_code as int; REST historically serialized it as string — normalize to string. */
 function normalizeWsSignal(signal: WsUnassignedSignal): UnassignedSignal {
@@ -44,12 +56,21 @@ function normalizeWsSignal(signal: WsUnassignedSignal): UnassignedSignal {
  * ungated server-side and keep running regardless; history and unassigned-signals are
  * management routes that answer 402, so once we know the clinic is blocked we stop
  * asking for them rather than generating a guaranteed 402 every 5 seconds.
+ *
+ * `floor` narrows what this screen ANNOUNCES (beep, repeat beep, tab-title count) to one
+ * floor, for a wall display opened as /wall?floor=N. The feed itself stays whole; a
+ * board that shows floor 2 must simply not sound the alarm for a call it does not show.
  */
-export function useCallsFeed(token: string | null, blocked = false, role = '') {
+export function useCallsFeed(token: string | null, blocked = false, role = '', floor: number | null = null) {
   const [activeCalls, setActiveCalls] = useState<Map<number, ActiveCall>>(new Map());
   const [history, setHistory] = useState<HistoryCall[]>([]);
   const [unassignedSignals, setUnassignedSignals] = useState<UnassignedSignal[]>([]);
-  const [connStatus, setConnStatus] = useState<ConnStatus>('connecting');
+  const [wsStatus, setConnStatus] = useState<ConnStatus>('connecting');
+  // The socket can look open long after the link behind it has died (nothing is ever
+  // sent on it, so a half-open connection raises no close). The poll is the only thing
+  // that actually proves the server is reachable, so its failures feed the indicator.
+  const [pollStale, setPollStale] = useState(false);
+  const pollFailures = useRef(0);
   const [audioBlocked, setAudioBlocked] = useState<boolean>(() => isAudioBlocked());
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimer = useRef<number | null>(null);
@@ -65,10 +86,18 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
   // socket and the active-call poll must survive it untouched.
   const blockedRef = useRef(blocked);
   const roleRef = useRef(role);
+  const floorRef = useRef(floor);
   useEffect(() => {
     blockedRef.current = blocked;
     roleRef.current = role;
-  }, [blocked, role]);
+    floorRef.current = floor;
+  }, [blocked, role, floor]);
+
+  /** Whether this screen announces a call on `callFloor` (see `floor` above). */
+  const announces = useCallback(
+    (callFloor: number) => floorRef.current === null || callFloor === floorRef.current,
+    []
+  );
 
   const commitCalls = useCallback((next: Map<number, ActiveCall>) => {
     callsRef.current = next;
@@ -77,17 +106,26 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
 
   const refreshActive = useCallback(async () => {
     const startedAt = Date.now();
-    const data = await api.getActiveCalls();
+    let data: ActiveCall[];
+    try {
+      data = await api.getActiveCalls();
+    } catch (err) {
+      pollFailures.current += 1;
+      if (pollFailures.current >= POLL_FAILURES_BEFORE_STALE) setPollStale(true);
+      throw err;
+    }
+    pollFailures.current = 0;
+    setPollStale(false);
     if (lastWsEventAt.current > startedAt) return; // stale snapshot — WS already moved on
     const prev = callsRef.current;
     const next = new Map(data.map((c) => [c.call_id, c]));
     // Calls that arrive via the poll fallback (WS down) must alert too.
-    if (initialLoadDone.current && [...next.keys()].some((id) => !prev.has(id))) {
+    if (initialLoadDone.current && data.some((c) => !prev.has(c.call_id) && announces(c.floor))) {
       playAlert();
     }
     initialLoadDone.current = true;
     commitCalls(next);
-  }, [commitCalls]);
+  }, [commitCalls, announces]);
 
   const refreshHistory = useCallback(async () => {
     if (blockedRef.current) return; // management route: a 402 is certain, don't ask
@@ -119,7 +157,16 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
   }, []);
 
   const ackCall = useCallback(async (callId: number) => {
-    await api.ackCall(callId);
+    try {
+      await api.ackCall(callId);
+    } catch (err) {
+      // 409 == somebody else got there first, 404 == the call is gone. Either way the
+      // card is no longer true and must leave the board now, not at the next poll.
+      // Anything else (network, 403, 5xx) is a real failure: the card stays and the
+      // caller shows the error.
+      const status = httpStatusOf(err);
+      if (status !== 409 && status !== 404) throw err;
+    }
     lastWsEventAt.current = Date.now(); // local mutation: protect it from in-flight snapshots too
     const next = new Map(callsRef.current);
     next.delete(callId);
@@ -139,25 +186,50 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
     };
     refreshAll();
 
+    function nextDelay(): number {
+      const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt);
+      attempt += 1;
+      return delay * (0.75 + Math.random() * 0.5);
+    }
+
     function connectWs() {
       if (cancelled) return;
       const ws = new WebSocket(wsUrl(), wsProtocols(token!));
       wsRef.current = ws;
 
+      // The server ACCEPTS the socket before it can refuse it (4401/4503), so "open"
+      // proves nothing. Resetting the backoff there made a database outage a 2-second
+      // reconnect loop from every board. It resets once the socket has delivered a
+      // message or stayed up for a while.
+      let stable: number | undefined;
       ws.onopen = () => {
-        attempt = 0;
+        stable = window.setTimeout(() => {
+          attempt = 0;
+        }, 10_000);
         setConnStatus('live');
         // Anything that happened while the socket was down was never pushed to us;
         // catch up now instead of waiting for the next poll tick.
         refreshAll();
       };
       ws.onclose = (evt) => {
+        window.clearTimeout(stable);
         setConnStatus('disconnected');
         if (cancelled) return;
         if (evt.code === WS_CLOSE_UNAUTHORIZED) {
-          // Invalid/expired/wrong-role token: reconnecting with the same token would
-          // just loop every 2s forever — drop the session instead.
-          triggerUnauthorized();
+          // The server says the token/user is no longer valid. Reconnecting with a dead
+          // token would loop forever -- but a socket close is not trusted on its own to
+          // wipe the session (older servers sent 4401 for a mere database hiccup, and
+          // every wall display in every clinic ended up on the login page). One REST
+          // call settles it: only a real 401 logs out, anything else reconnects.
+          const delay = nextDelay();
+          void verifySession().then((verdict) => {
+            if (cancelled) return;
+            if (verdict === 'invalid') {
+              triggerUnauthorized();
+              return;
+            }
+            reconnectTimer.current = window.setTimeout(connectWs, delay);
+          });
           return;
         }
         if (evt.code === WS_CLOSE_SUSPENDED) {
@@ -169,12 +241,13 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
           triggerBlocked(true);
           return;
         }
-        const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt);
-        attempt += 1;
-        reconnectTimer.current = window.setTimeout(connectWs, delay * (0.75 + Math.random() * 0.5));
+        // Everything else -- including WS_CLOSE_UNVERIFIED (4503), the server's "could
+        // not check you right now" -- is a plain drop: keep the session, back off, retry.
+        reconnectTimer.current = window.setTimeout(connectWs, nextDelay());
       };
       ws.onerror = () => ws.close();
       ws.onmessage = (evt) => {
+        attempt = 0;
         let msg: WsMessage;
         try {
           msg = JSON.parse(evt.data) as WsMessage;
@@ -187,7 +260,9 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
           // The poll fallback can independently observe and beep for the same call
           // right before this WS push lands (e.g. around a WS reconnect) -- only alert
           // here if this call id is genuinely new to us.
-          if (!prev.has(msg.call.call_id)) playAlert();
+          // `repeat` is the server saying the patient pressed again on a call we
+          // already hold: that must sound even though the id is known.
+          if ((msg.repeat || !prev.has(msg.call.call_id)) && announces(msg.call.floor)) playAlert();
           commitCalls(new Map(prev).set(msg.call.call_id, msg.call));
           refreshHistory().catch(() => {});
         } else if (msg.type === 'ack') {
@@ -196,6 +271,10 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
           commitCalls(next);
           refreshHistory().catch(() => {});
         } else if (msg.type === 'unassigned_signal') {
+          // Clinic-wide broadcast, but pairing is an admin job and only an admin's list
+          // is ever reconciled by the poll (refreshUnassigned). Kept for anyone else it
+          // would be a badge on a tab she cannot act on, growing until the page reloads.
+          if (roleRef.current !== 'admin') return;
           const incoming = normalizeWsSignal(msg.signal);
           setUnassignedSignals((prev) => {
             const idx = prev.findIndex((s) => s.ev1527_code === incoming.ev1527_code);
@@ -225,8 +304,12 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
       if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
       wsRef.current?.close();
     };
-  }, [token, refreshActive, refreshHistory, refreshUnassigned, commitCalls]);
+  }, [token, refreshActive, refreshHistory, refreshUnassigned, commitCalls, announces]);
 
+  // What the UI is told. A socket that still reads "open" does not outrank a poll that
+  // keeps failing: claiming "connected" over a board nobody can refresh is the one
+  // wrong answer here. It also drops the poll back to its fast cadence.
+  const connStatus: ConnStatus = pollStale ? 'disconnected' : wsStatus;
   const live = connStatus === 'live';
   useEffect(() => {
     if (!token) return;
@@ -240,7 +323,10 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
 
   // The waiting count in the tab title, so a call is visible from another tab or a
   // minimised window, where the board itself cannot be seen.
-  const waitingCount = activeCalls.size;
+  let waitingCount = 0;
+  for (const c of activeCalls.values()) {
+    if (floor === null || c.floor === floor) waitingCount += 1;
+  }
   useEffect(() => {
     document.title = waitingCount > 0 ? `(${waitingCount}) Chaqiruv — NurseCall` : BASE_TITLE;
   }, [waitingCount]);
@@ -261,7 +347,7 @@ export function useCallsFeed(token: string | null, blocked = false, role = '') {
   // calls rather than by the arrival event, so it also covers the cases arrival alone
   // missed: a call that came in while audio was still blocked, a page reloaded onto a
   // ward that already has calls open, and a call nobody happened to be in the room for.
-  const hasWaiting = activeCalls.size > 0;
+  const hasWaiting = waitingCount > 0;
   useEffect(() => {
     if (!hasWaiting) return;
     const id = window.setInterval(() => {
