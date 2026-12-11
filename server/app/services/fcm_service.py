@@ -22,6 +22,14 @@ logger = logging.getLogger(__name__)
 _SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 _TIMEOUT = 10
 
+# What send() returns when the message did not go out for a reason that may pass: no
+# access token, no network, no answer. Distinct from None (sent, or not worth retrying)
+# so the caller can leave the alert pending instead of calling it delivered -- and never
+# one of the codes that mean a dead token, so it cannot cost a nurse her registration.
+TRANSIENT = "TRANSIENT"
+# FCM's own "try again" answers.
+_RETRYABLE_CODES = frozenset({"UNAVAILABLE", "INTERNAL", "QUOTA_EXCEEDED"})
+
 # google-auth refreshes the access token itself, but the Credentials object is not
 # documented as thread-safe and a BackgroundTask may run on any worker thread.
 _lock = threading.Lock()
@@ -111,9 +119,10 @@ def _access_token() -> str | None:
 
 
 def send(token: str, *, title: str, body: str, data: dict[str, str]) -> str | None:
-    """Delivers one message. Returns an FCM error code when the token is permanently
-    dead so the caller can drop it, and None in every other case -- including transient
-    failures, which must not cost a nurse her registration.
+    """Delivers one message. Returns None when it was sent (or can never be: FCM not
+    set up, a malformed message), an FCM error code when FCM refused it -- the caller
+    drops the token only on the codes that mean it is permanently dead -- and TRANSIENT
+    when it may go through on another attempt.
     """
     loaded = _load()
     if loaded is None:
@@ -122,7 +131,7 @@ def send(token: str, *, title: str, body: str, data: dict[str, str]) -> str | No
 
     access = _access_token()
     if access is None:
-        return None
+        return TRANSIENT
 
     # Data-only, with no `notification` block, and that is the whole point.
     #
@@ -167,7 +176,7 @@ def send(token: str, *, title: str, body: str, data: dict[str, str]) -> str | No
         )
     except requests.RequestException:
         logger.exception("FCM so'rovi yuborilmadi")
-        return None
+        return TRANSIENT
 
     if resp.status_code < 300:
         return None
@@ -191,4 +200,6 @@ def send(token: str, *, title: str, body: str, data: dict[str, str]) -> str | No
     # clinic at once.
     if error_code == "INVALID_ARGUMENT" and "registration token" not in message.lower():
         return None
+    if error_code in _RETRYABLE_CODES or (error_code is None and resp.status_code >= 500):
+        return TRANSIENT
     return error_code

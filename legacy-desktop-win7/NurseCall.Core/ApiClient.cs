@@ -65,13 +65,67 @@ namespace NurseCall.Core
         /// </summary>
         private static async Task<JToken?> DecodeAsync(HttpResponseMessage r)
         {
+            var status = (int)r.StatusCode;
+            var ok = status >= 200 && status < 300;
             var text = await r.Content.ReadAsStringAsync().ConfigureAwait(false);
-            JToken? body = string.IsNullOrEmpty(text) ? null : JToken.Parse(text);
-            if ((int)r.StatusCode >= 200 && (int)r.StatusCode < 300) return body;
-            var detail = body is JObject obj && obj["detail"]?.Type == JTokenType.String
-                ? obj["detail"]!.Value<string>()!
-                : $"Server xatosi ({(int)r.StatusCode})";
-            throw new ApiException((int)r.StatusCode, detail);
+            JToken? body = null;
+            if (!string.IsNullOrEmpty(text))
+            {
+                try
+                {
+                    body = JToken.Parse(text);
+                }
+                catch (JsonException)
+                {
+                    // Not JSON at all -- nginx's own HTML 502 page while the
+                    // backend restarts, typically. Still an ApiException
+                    // with the real status, never a parser error escaping to
+                    // callers that only know how to handle ApiException.
+                    if (ok) throw new ApiException(status, "Server javobini o'qib bo'lmadi");
+                }
+            }
+            if (ok) return body;
+            throw new ApiException(status, DetailOf(body, status), IsBackendError(body));
+        }
+
+        /// <summary>
+        /// Whether an error body is the backend's own (<c>{"detail": ...}</c>,
+        /// the only error shape FastAPI produces) rather than something an
+        /// intermediary answered in its place -- see
+        /// <see cref="ApiException.IsUnauthorized"/>.
+        /// </summary>
+        public static bool IsBackendError(JToken? body) => body is JObject obj && obj["detail"] != null;
+
+        /// <summary>
+        /// The human-readable part of an error body. <c>detail</c> is a
+        /// plain string for the errors the backend raises itself, but
+        /// FastAPI's own validation errors (422) carry a list of
+        /// <c>{"msg": ...}</c> objects instead -- both are read, and
+        /// anything else falls back to the status code rather than throwing.
+        /// </summary>
+        public static string DetailOf(JToken? body, int status)
+        {
+            var fallback = $"Server xatosi ({status})";
+            if (!(body is JObject obj)) return fallback;
+            var detail = obj["detail"];
+            if (detail == null) return fallback;
+            if (detail.Type == JTokenType.String)
+            {
+                var text = detail.Value<string>();
+                return string.IsNullOrWhiteSpace(text) ? fallback : text!;
+            }
+            if (detail is JArray items)
+            {
+                foreach (var item in items)
+                {
+                    if (item.Type == JTokenType.String) return item.Value<string>() ?? fallback;
+                    if (item is JObject entry && entry["msg"]?.Type == JTokenType.String)
+                    {
+                        return entry["msg"]!.Value<string>() ?? fallback;
+                    }
+                }
+            }
+            return fallback;
         }
 
         private async Task<JToken?> SendAsync(HttpRequestMessage req)

@@ -79,3 +79,13 @@ backups_from_server/
 legacy-desktop-win7/**/bin/
 legacy-desktop-win7/**/obj/
 legacy-desktop-win7/installer/dist/
+
+# Yig'ilgan o'rnatuvchilar (APK, Setup .exe) — tarqatish uchun nusxalar, manba emas.
+# *.apk yuqorida istisno qilingan, lekin .exe emas edi: `git add -A` ularni qo'shib yuborardi.
+release_builds/
+
+# .env nusxalari (sir saqlaydi) — hech qachon commit qilinmaydi
+server/.env*
+
+# soat-build/repo — shu repozitoriyning ichki nusxasi, alohida shoxga saqlandi
+repo/

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 
 private const val REMOTE_INPUT_KEY = "nc_login_input"
 
@@ -67,6 +69,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Token yo'q bo'lsa birinchi poll javobini kutmasdan kirish formasi
+        // ko'rsatiladi (aks holda bir lahza bo'sh "Ulanmoqda..." ekrani chiqardi).
+        if (AppPrefs.getToken(this) == null) {
+            CallState.status.value = ConnectionStatus.UNAUTHORIZED
+        }
 
         ContextCompat.startForegroundService(this, Intent(this, CallMonitorService::class.java))
 
@@ -85,7 +93,7 @@ class MainActivity : ComponentActivity() {
 private fun statusText(status: ConnectionStatus): String = when (status) {
     ConnectionStatus.CONNECTING -> "Ulanmoqda..."
     ConnectionStatus.CONNECTED -> "Ulandi"
-    ConnectionStatus.DISCONNECTED -> "Ulanish yo'q"
+    ConnectionStatus.DISCONNECTED -> "Aloqa yo'q"
     ConnectionStatus.UNAUTHORIZED -> "Token sozlanmagan"
     ConnectionStatus.OUTDATED -> "Yangilanish kerak"
 }
@@ -93,6 +101,8 @@ private fun statusText(status: ConnectionStatus): String = when (status) {
 private fun statusColor(status: ConnectionStatus): Color = when (status) {
     ConnectionStatus.CONNECTED -> NurseCallTokens.ColorDark.ok
     ConnectionStatus.CONNECTING -> NurseCallTokens.ColorDark.attn
+    // Aloqa yo'qligi ko'zga tashlanishi kerak: ro'yxat eskirgan bo'lishi mumkin.
+    ConnectionStatus.DISCONNECTED -> NurseCallTokens.ColorDark.attn
     else -> NurseCallTokens.ColorDark.borderField
 }
 
@@ -106,6 +116,29 @@ private fun getAgeStep(createdAtIso: String): Int {
         s < NurseCallTokens.Call.thresholdsSec[2] -> 2
         else -> 3
     }
+}
+
+// Xona raqami har doim "101" emas: haqiqiy klinikalarda u "306- xona", "314-xona "
+// ko'rinishida yozilgan (to'qqiz belgigacha), va serverda uzunlik cheklovi yo'q.
+// 48sp da bunday matn 1.2" ekranga sig'maydi -- ikki-uch qatorga bo'linib, markazga
+// tekislangan ustunni cho'zadi va "Tasdiqlash" tugmasini ekrandan tashqariga suradi.
+// Ya'ni hamshira chaqiruvni ko'radi, lekin qabul qila olmaydi. Shuning uchun o'lcham
+// uzunlikka qarab tanlanadi va matn bir qatorda qoladi.
+internal fun roomNumberFontSize(room: String) = when (room.trim().length) {
+    in 0..4 -> NurseCallTokens.Size.watchCallRoomNumberMax
+    in 5..6 -> 34.sp
+    in 7..9 -> 26.sp
+    else -> 20.sp
+}
+
+// Ko'p chaqiruvli ro'yxatda har bir chip "Xona <raqam>" deb yozilardi. Lekin
+// ishlab turgan klinikalarda xonaning o'zi "314-xona" deb nomlangan, ya'ni
+// hamshira ekranda "Xona 314-xona" degan takrorni ko'rardi (emulyatorda
+// tasdiqlangan). Mantiq mobil ilovadagi roomLabel() bilan bir xil: nomda
+// "xona" so'zi allaqachon bo'lsa, old qo'shimcha qo'shilmaydi.
+internal fun roomChipLabel(roomNumber: String): String {
+    val trimmed = roomNumber.trim()
+    return if (trimmed.lowercase().contains("xona")) trimmed else "Xona $trimmed"
 }
 
 private fun billingText(notice: BillingNotice): String? = when {
@@ -124,10 +157,50 @@ fun CallMonitorScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
+    var ackError by remember { mutableStateOf<String?>(null) }
+    var ackBusy by remember { mutableStateOf(false) }
+
+    // Ro'yxat o'zgarsa (chaqiruv yopildi yoki yangisi keldi) eski xato matni
+    // endi shu ekranga tegishli emas.
+    LaunchedEffect(calls) { ackError = null }
+
+    // Qabul qilish. Avval xato jimgina yutilardi: tarmoq uzilgan, qavat
+    // biriktirilmagan (403) yoki server xatosi — hammasi "hech narsa bo'lmadi"
+    // bo'lib ko'rinardi va hamshira bosganini qabul qilingan deb o'ylashi mumkin edi.
+    fun ack(call: Call) {
+        if (ackBusy) return
+        ackBusy = true
+        ackError = null
+        scope.launch(Dispatchers.IO) {
+            val ex = runCatching { ApiClient.ackCall(context, call.callId) }.exceptionOrNull()
+            val msg = when {
+                ex == null -> null
+                // 409/404: boshqa hamshira allaqachon qabul qilgan yoki chaqiruv
+                // yopilgan — bu xato emas, ro'yxat yangilanishi kifoya.
+                ex is HttpStatusException && (ex.code == 409 || ex.code == 404) -> null
+                ex is HttpStatusException && ex.code == 403 -> "Bu qavat sizga biriktirilmagan"
+                ex is UnauthorizedException -> "Qabul qilinmadi — qayta kiring"
+                ex is HttpStatusException -> "Qabul qilinmadi (xato ${ex.code})"
+                else -> "Qabul qilinmadi — aloqa yo'q"
+            }
+            // Natijani 5 soniyalik poll'ni kutmasdan ko'rsatish uchun.
+            CallState.wakePoll()
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                ackBusy = false
+                ackError = msg
+            }
+        }
+    }
 
     MaterialTheme {
         Scaffold(timeText = { TimeText() }) {
-            if (status == ConnectionStatus.CONNECTED) {
+            // Kirish formasi FAQAT sessiya yo'q bo'lganda. Avval CONNECTED'dan
+            // boshqa har qanday holat (bitta uzilgan so'rov ham) chaqiruvlar
+            // ekranini kirish formasi bilan almashtirardi: xona raqami va
+            // "Tasdiqlash" tugmasi yo'qolar, hamshira o'zini chiqarib yuborilgan
+            // deb o'ylardi. Endi aloqa uzilganda oxirgi ma'lum chaqiruvlar
+            // "Aloqa yo'q" belgisi bilan ekranda qoladi.
+            if (status != ConnectionStatus.UNAUTHORIZED && status != ConnectionStatus.OUTDATED) {
                 val pagerState = rememberPagerState(pageCount = { 2 })
                 HorizontalPager(
                     state = pagerState,
@@ -204,6 +277,14 @@ fun CallMonitorScreen() {
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.Center
                                 ) {
+                                    if (status != ConnectionStatus.CONNECTED) {
+                                        Text(
+                                            text = statusText(status),
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                     Text(
                                         text = "${call.floor}-qavat",
                                         color = Color.White,
@@ -211,30 +292,27 @@ fun CallMonitorScreen() {
                                         fontWeight = FontWeight.Medium
                                     )
                                     Text(
-                                        text = call.roomNumber,
+                                        text = call.roomNumber.trim(),
                                         color = Color.White,
-                                        fontSize = NurseCallTokens.Size.watchCallRoomNumberMax,
-                                        fontWeight = FontWeight.Bold
+                                        fontSize = roomNumberFontSize(call.roomNumber),
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Chip(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(NurseCallTokens.Size.watchCallAckHeight),
-                                        onClick = {
-                                            scope.launch(Dispatchers.IO) {
-                                                runCatching {
-                                                    ApiClient.ackCall(context, call.callId)
-                                                }
-                                            }
-                                        },
+                                        onClick = { ack(call) },
                                         colors = ChipDefaults.chipColors(
                                             backgroundColor = NurseCallTokens.Call.slabDark,
                                             contentColor = fill
                                         ),
                                         label = {
                                             Text(
-                                                text = "Tasdiqlash",
+                                                text = if (ackBusy) "..." else "Tasdiqlash",
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 16.sp,
                                                 color = fill,
@@ -242,6 +320,16 @@ fun CallMonitorScreen() {
                                             )
                                         }
                                     )
+                                    ackError?.let { msg ->
+                                        Text(
+                                            text = msg,
+                                            color = Color.White,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 2,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -279,13 +367,38 @@ fun CallMonitorScreen() {
                                     )
                                 }
 
-                                if (calls.isEmpty()) {
+                                ackError?.let { msg ->
                                     Text(
-                                        text = "Faol chaqiruvlar yo'q",
+                                        text = msg,
                                         maxLines = 2,
-                                        style = MaterialTheme.typography.body2,
-                                        color = NurseCallTokens.ColorDark.text3
+                                        style = MaterialTheme.typography.caption2,
+                                        color = NurseCallTokens.ColorDark.attn,
+                                        textAlign = TextAlign.Center
                                     )
+                                }
+
+                                if (calls.isEmpty()) {
+                                    // "Faol chaqiruvlar yo'q" faqat server buni
+                                    // tasdiqlaganda. Ulanmagan/uzilgan holatda
+                                    // bo'sh ro'yxat "chaqiruv yo'q" degani EMAS —
+                                    // shunchaki bilmaymiz, va ekran aynan shuni aytishi kerak.
+                                    if (status == ConnectionStatus.CONNECTED) {
+                                        Text(
+                                            text = "Faol chaqiruvlar yo'q",
+                                            maxLines = 2,
+                                            style = MaterialTheme.typography.body2,
+                                            color = NurseCallTokens.ColorDark.text3
+                                        )
+                                    } else {
+                                        Text(
+                                            text = statusText(status),
+                                            maxLines = 2,
+                                            style = MaterialTheme.typography.body2,
+                                            fontWeight = FontWeight.Bold,
+                                            color = NurseCallTokens.ColorDark.attn,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
                                     billing?.let { notice ->
                                         billingText(notice)?.let { msg ->
                                             Text(
@@ -304,19 +417,18 @@ fun CallMonitorScreen() {
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(NurseCallTokens.Size.watchCallAckHeight),
-                                            onClick = {
-                                                scope.launch(Dispatchers.IO) {
-                                                    runCatching {
-                                                        ApiClient.ackCall(context, call.callId)
-                                                    }
-                                                }
-                                            },
+                                            onClick = { ack(call) },
                                             colors = ChipDefaults.chipColors(
                                                 backgroundColor = fill,
                                                 contentColor = Color.White
                                             ),
                                             label = {
-                                                Text(text = "Xona ${call.roomNumber}", maxLines = 1, fontWeight = FontWeight.Bold)
+                                                Text(
+                                                    text = roomChipLabel(call.roomNumber),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    fontWeight = FontWeight.Bold
+                                                )
                                             },
                                             secondaryLabel = {
                                                 Text(text = "${call.floor}-qavat", maxLines = 1)
@@ -388,6 +500,10 @@ private fun LoginForm() {
             val res = runCatching {
                 val token = ApiClient.login(context, cleanEmail, cleanPassword)
                 AppPrefs.setLastEmail(context, cleanEmail)
+                // Holat tokendan OLDIN: setToken poll siklini uyg'otadi va u
+                // CONNECTED qo'yadi — keyin yozilgan CONNECTING uni bosib ketmasin.
+                // Kirish formasi darhol yopiladi, natija bir zumda ko'rinadi.
+                CallState.status.value = ConnectionStatus.CONNECTING
                 AppPrefs.setToken(context, token)
             }
             kotlinx.coroutines.withContext(Dispatchers.Main) {

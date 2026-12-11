@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/client.dart';
 import '../api/models.dart';
+import '../core/room_label.dart';
 import 'shift_stats.dart';
 import '../theme/tokens.dart';
 
@@ -255,7 +256,7 @@ class _Row extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        '${row.roomNumber}-xona',
+                        roomLabel(row.roomNumber),
                         style: TextStyle(
                           color: p.text1,
                           fontSize: 15.5,

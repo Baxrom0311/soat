@@ -13,6 +13,9 @@ import java.util.concurrent.TimeUnit
 class UnauthorizedException : IOException("Token yaroqsiz yoki muddati o'tgan")
 class InvalidCredentialsException : IOException("Email yoki parol noto'g'ri")
 
+/** Server HTTP xato kodi bilan javob berdi — ekranda nima bo'lganini aytish uchun kod kerak. */
+class HttpStatusException(val code: Int) : IOException("HTTP $code")
+
 /** Obuna holati haqidagi ogohlantirish. Pul/narx ma'lumoti yo'q — hamshira
  * faqat "obuna tugayapti" faktini ko'rishi kerak. */
 data class BillingNotice(val warn: Boolean, val daysLeft: Int?, val blocked: Boolean)
@@ -31,9 +34,11 @@ object ApiClient {
     private fun baseUrl(context: Context): String {
         val host = AppPrefs.getServerHost(context, defaultHost)
         val port = AppPrefs.getServerPort(context, defaultPort)
-        // https istalgan portda ishlashi mumkin — scheme alohida sozlanadi
-        // (provisioning'da --es scheme http faqat lokal sinov uchun).
-        val scheme = AppPrefs.getScheme(context, if (port == 443) "https" else "http")
+        // Doim https, faqat provisioning'da ANIQ `--es scheme http` berilgan
+        // bo'lsa http (lokal sinov). Avval 443 dan boshqa har qanday port jimgina
+        // http ga tushardi: masalan 8443 portli server sozlansa, parol va token
+        // ochiq matnda ketardi.
+        val scheme = AppPrefs.getScheme(context, "https")
         val portSuffix = if ((scheme == "https" && port == 443) || (scheme == "http" && port == 80)) "" else ":$port"
         return "$scheme://$host$portSuffix"
     }
@@ -163,7 +168,7 @@ object ApiClient {
 
         client.newCall(request).execute().use { response ->
             if (response.code == 401) throw UnauthorizedException()
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            if (!response.isSuccessful) throw HttpStatusException(response.code)
         }
     }
 }

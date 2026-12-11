@@ -11,7 +11,15 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- CallAlarmService: keeps the alarm ringing after the nurse leaves the app. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- specialUse, not mediaPlayback. Google Play defines mediaPlayback as
+         "continuing audio or video playback in the background": a music or video
+         app whose playback the user started. This service plays one looping alert
+         tone that nobody chose and that stops the moment the call is accepted, and
+         Play has rejected alert-tone apps for claiming that type. specialUse is the
+         honest answer, because Android has no foreground service type for a patient
+         call alarm and specialUse is what covers exactly that case. The subtype
+         below is the justification Play's review reads. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application
         android:label="NurseCall"
@@ -54,7 +62,11 @@
         <service
             android:name=".CallAlarmService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="patient_call_alarm" />
+        </service>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

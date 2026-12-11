@@ -6,7 +6,8 @@ Postgres only delivers on commit) never tells another process about something th
 not happen.
 
 Push is claimed before it is sent, so the request that created the event and the sweeper
-never both send it. A claim that never completes -- the process died mid-send -- is
+never both send it. A send that delivered nothing because the provider or the network
+failed is released back to the sweeper and retried, up to PUSH_MAX_ATTEMPTS. A claim that never completes -- the process died mid-send -- is
 retried after PUSH_RECLAIM_SECONDS. That can mean a phone buzzes twice for one call;
 the alternative is a nurse never hearing about it, which is worse.
 """
@@ -72,18 +73,50 @@ def record(
     return event.id
 
 
-def _send(clinic_id: int, push: dict) -> None:
+def _send(clinic_id: int, push: dict) -> bool:
+    """Sends one push. False means nothing was delivered for a reason that may pass
+    (push provider down, network), so the event must stay pending."""
+    from app.repositories import call_repo
     from app.services import push_service
 
     kind = push.get("kind")
     if kind == "new_call":
-        push_service.send_new_call_notifications(
-            clinic_id, call_id=push["call_id"], room_number=push["room_number"], floor=push["floor"]
+        # A retried or swept alert can be minutes old. If the call was answered (or
+        # expired) in the meantime, ringing phones for it now would undo the cancel
+        # that already went out.
+        with SessionLocal() as db:
+            still_waiting = call_repo.is_active(db, push["call_id"])
+        if not still_waiting:
+            return True
+        extra = {}
+        if push.get("waited_seconds") is not None:
+            # A repeat press: the notification says how long the patient has waited.
+            extra["waited_seconds"] = push["waited_seconds"]
+        result = push_service.send_new_call_notifications(
+            clinic_id,
+            call_id=push["call_id"],
+            room_number=push["room_number"],
+            floor=push["floor"],
+            **extra,
         )
     elif kind == "cancel":
-        push_service.send_ack_notifications(clinic_id, push["call_id"])
+        result = push_service.send_ack_notifications(clinic_id, push["call_id"])
     else:
         logger.warning("Unknown push kind %r, dropping", kind)
+        return True
+    # Only an explicit False means "nothing got through, try again".
+    return result is not False
+
+
+def _release(event_id: int) -> None:
+    """Hands a push that could not be delivered back to the sweeper: clearing the claim
+    makes it due again on the next sweep instead of after PUSH_RECLAIM_SECONDS, which
+    exists for a process that died and is far too long to wait on a provider hiccup.
+    push_attempts was already counted by the claim, so PUSH_MAX_ATTEMPTS and
+    PUSH_GIVE_UP_SECONDS still bound how long this goes on."""
+    with SessionLocal() as db:
+        db.execute(update(OutboxEvent).where(OutboxEvent.id == event_id).values(push_claimed_at=None))
+        db.commit()
 
 
 def _mark_done(event_id: int) -> None:
@@ -117,8 +150,11 @@ def deliver_push(event_id: int) -> None:
             db.commit()
         if row is None:
             return
-        _send(row.clinic_id, row.push)
-        _mark_done(event_id)
+        if _send(row.clinic_id, row.push):
+            _mark_done(event_id)
+        else:
+            logger.warning("Push for outbox event %s was not delivered; the sweeper will retry it", event_id)
+            _release(event_id)
     except Exception:
         logger.exception("Push for outbox event %s failed; the sweeper will retry it", event_id)
 
@@ -158,8 +194,11 @@ def sweep_pushes(limit: int = 50) -> int:
 
     for row in rows:
         try:
-            _send(row.clinic_id, row.push)
-            _mark_done(row.id)
+            if _send(row.clinic_id, row.push):
+                _mark_done(row.id)
+            else:
+                logger.warning("Swept push for outbox event %s was not delivered; will retry", row.id)
+                _release(row.id)
         except Exception:
             logger.exception("Swept push for outbox event %s failed", row.id)
     return len(rows)

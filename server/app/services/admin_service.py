@@ -628,6 +628,15 @@ def reset_staff_password(
 # ---------------------------------------------------------------- Payments
 
 
+def _replayed_payment(existing, clinic_id: int) -> PaymentOut:
+    """An idempotency key that already has a payment: the same request again returns
+    that payment, but the same key against a DIFFERENT clinic is a client bug, and
+    answering it with somebody else's payment (or a 500) would hide it."""
+    if existing.clinic_id != clinic_id:
+        raise Conflict("Bu idempotency_key boshqa klinikaning to'lovi uchun ishlatilgan")
+    return PaymentOut.model_validate(existing)
+
+
 def record_payment(
     db: Session,
     clinic_id: int,
@@ -648,9 +657,9 @@ def record_payment(
     # payments racing each other; it does nothing for a sequential retry of the SAME
     # one, which is what this check is for.
     if idempotency_key is not None:
-        existing = payment_repo.get_by_idempotency_key(db, clinic_id, idempotency_key)
+        existing = payment_repo.get_by_idempotency_key(db, idempotency_key)
         if existing is not None:
-            return PaymentOut.model_validate(existing)
+            return _replayed_payment(existing, clinic_id)
 
     # Row-locked read: two overlapping payments (double-click / retry) would otherwise
     # both read the same paid_until and one would overwrite the other, losing a period.
@@ -666,7 +675,9 @@ def record_payment(
     if not allow_amount_mismatch:
         plan = plan_repo.get(db, clinic.plan_id) if clinic.plan_id else None
         device_count = device_repo.count_by_clinic(db).get(clinic_id, 0)
-        expected = billing.effective_price(clinic, plan, device_count, now)
+        # For the period this payment actually covers, not the clinic's configured
+        # one: a monthly clinic paying three months owes three months.
+        expected = billing.price_for_period(clinic, plan, device_count, period_months, now)
         # A typo'd figure would otherwise be stored as gospel and quietly corrupt the
         # revenue record; a genuine part payment sets allow_amount_mismatch instead.
         if expected is not None and amount != expected:
@@ -711,9 +722,9 @@ def record_payment(
         # request's payment is the real one; return it instead of erroring.
         db.rollback()
         if idempotency_key is not None:
-            existing = payment_repo.get_by_idempotency_key(db, clinic_id, idempotency_key)
+            existing = payment_repo.get_by_idempotency_key(db, idempotency_key)
             if existing is not None:
-                return PaymentOut.model_validate(existing)
+                return _replayed_payment(existing, clinic_id)
         raise
     audit_service.record(
         db,

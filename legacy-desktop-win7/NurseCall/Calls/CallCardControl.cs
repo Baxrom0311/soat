@@ -22,7 +22,10 @@ namespace NurseCall.Calls
         private readonly TextBlock _elapsedText;
         private readonly Button _ackButton;
         private readonly TextBlock _ackLabel;
+        private readonly Border _floorChip;
+        private readonly TextBlock _floorText;
         private bool _busy;
+        private int _step;
 
         public Call Call { get; }
         public event Action? Acknowledge;
@@ -36,11 +39,6 @@ namespace NurseCall.Calls
             BorderThickness = new Thickness(1);
             Effect = UiHelpers.Elevation();
 
-            var step = AgeStep.Compute(call.Waited(now));
-            var style = WpfTokens.StepBrushes(step);
-            Background = style.Card;
-            BorderBrush = style.Border;
-
             var root = new StackPanel();
 
             var topRow = new Grid();
@@ -51,28 +49,28 @@ namespace NurseCall.Calls
             var roomAndFloor = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
             roomAndFloor.Children.Add(new TextBlock
             {
-                Text = call.RoomNumber,
-                FontSize = 48,
+                Text = call.RoomNumber.Trim(),
+                FontSize = RoomFontSize(call.RoomNumber),
                 FontWeight = FontWeights.Bold,
                 Foreground = Brushes.White,
                 VerticalAlignment = VerticalAlignment.Bottom,
+                TextTrimming = TextTrimming.CharacterEllipsis,
             });
-            roomAndFloor.Children.Add(new Border
+            _floorText = new TextBlock
+            {
+                Text = $"{call.Floor}-qavat",
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+            };
+            _floorChip = new Border
             {
                 Margin = new Thickness(10, 0, 0, 6),
                 Padding = new Thickness(10, 2, 10, 2),
                 CornerRadius = new CornerRadius(6),
-                Background = style.Card,
-                BorderBrush = style.Border,
                 BorderThickness = new Thickness(1),
-                Child = new TextBlock
-                {
-                    Text = $"{call.Floor}-qavat",
-                    FontSize = 12,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = style.Accent,
-                },
-            });
+                Child = _floorText,
+            };
+            roomAndFloor.Children.Add(_floorChip);
             Grid.SetColumn(roomAndFloor, 0);
             topRow.Children.Add(roomAndFloor);
 
@@ -81,7 +79,6 @@ namespace NurseCall.Calls
                 Text = AgeStep.ElapsedLabel(call.Waited(now)),
                 FontSize = 17,
                 FontWeight = FontWeights.Bold,
-                Foreground = style.Accent,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right,
             };
@@ -94,7 +91,6 @@ namespace NurseCall.Calls
             {
                 Text = "Qabul qilish",
                 FontWeight = FontWeights.Bold,
-                Foreground = style.ButtonInk,
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
             _ackButton = new Button
@@ -102,7 +98,6 @@ namespace NurseCall.Calls
                 Content = _ackLabel,
                 Margin = new Thickness(0, 16, 0, 0),
                 Height = 46,
-                Background = style.ButtonGradient(),
                 BorderThickness = new Thickness(0),
                 Cursor = System.Windows.Input.Cursors.Hand,
                 Template = AckButtonTemplate(),
@@ -111,6 +106,47 @@ namespace NurseCall.Calls
             root.Children.Add(_ackButton);
 
             Child = root;
+            ApplyStep(AgeStep.Compute(call.Waited(now)));
+        }
+
+        /// <summary>
+        /// A room number is not always "101": the clinics running this today
+        /// have rooms called "306- xona" and "314-xona " (nine characters,
+        /// spaces included), and the server puts no limit on the field. At 48
+        /// point a card narrowed to its 300px minimum has roughly 135px for
+        /// the number, so a nine-character one would push the elapsed-time
+        /// clock out of the row and then be clipped mid-character by the
+        /// Grid. The size therefore follows the length, same ladder as the
+        /// watch app, with trimming as the last resort.
+        /// </summary>
+        private static double RoomFontSize(string roomNumber)
+        {
+            var length = (roomNumber ?? string.Empty).Trim().Length;
+            if (length <= 4) return 48;
+            if (length <= 6) return 34;
+            if (length <= 9) return 26;
+            return 20;
+        }
+
+        /// <summary>
+        /// Paints everything the waiting step colours: the card, the floor
+        /// chip, the clock and the acknowledge button. Called again from
+        /// <see cref="Tick"/> whenever the step changes -- the colours used
+        /// to be set once in the constructor, so a call that arrived calm
+        /// stayed calm-coloured however long it then waited.
+        /// </summary>
+        private void ApplyStep(int step)
+        {
+            _step = step;
+            var style = WpfTokens.StepBrushes(step);
+            Background = style.Card;
+            BorderBrush = style.Border;
+            _floorChip.Background = style.Card;
+            _floorChip.BorderBrush = style.Border;
+            _floorText.Foreground = style.Accent;
+            _elapsedText.Foreground = style.Accent;
+            _ackLabel.Foreground = style.ButtonInk;
+            _ackButton.Background = style.ButtonGradient();
         }
 
         /// <summary>
@@ -150,8 +186,18 @@ namespace NurseCall.Calls
             return template;
         }
 
-        /// <summary>Refreshes just the running clock -- called every second by the owning panel, not a full rebuild.</summary>
-        public void Tick(DateTime now) => _elapsedText.Text = AgeStep.ElapsedLabel(Call.Waited(now));
+        /// <summary>
+        /// Refreshes the running clock, and the colours when the wait has
+        /// crossed into the next step -- called every second by the owning
+        /// panel, not a full rebuild.
+        /// </summary>
+        public void Tick(DateTime now)
+        {
+            var waited = Call.Waited(now);
+            _elapsedText.Text = AgeStep.ElapsedLabel(waited);
+            var step = AgeStep.Compute(waited);
+            if (step != _step) ApplyStep(step);
+        }
 
         /// <summary>Two taps while one request is in flight would mean two nurses believing they answered.</summary>
         public void SetBusy(bool busy)

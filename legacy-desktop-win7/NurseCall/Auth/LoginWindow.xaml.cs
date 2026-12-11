@@ -110,6 +110,9 @@ namespace NurseCall.Auth
 
         private async System.Threading.Tasks.Task SubmitAsync()
         {
+            // Enter in the password box still arrives while a request is in
+            // flight (only the button is disabled) -- one login at a time.
+            if (!_submit.IsEnabled) return;
             _error.Visibility = Visibility.Collapsed;
             _submit.IsEnabled = false;
             _submit.Content = "Kirilmoqda...";
@@ -120,14 +123,10 @@ namespace NurseCall.Auth
                 DialogResult = true;
                 Close();
             }
-            catch (ApiException)
+            catch (Exception e)
             {
-                _error.Text = "Email yoki parol noto'g'ri";
-                _error.Visibility = Visibility.Visible;
-            }
-            catch (Exception)
-            {
-                _error.Text = "Serverga ulanib bo'lmadi — internetni tekshiring";
+                // Only a 401 is "wrong email or password" -- see LoginErrorText.
+                _error.Text = LoginErrorText.For(e);
                 _error.Visibility = Visibility.Visible;
             }
             finally

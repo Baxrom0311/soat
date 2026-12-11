@@ -323,7 +323,7 @@ export interface ContactRequest {
 }
 
 export type WsMessage =
-  | { type: 'new_call'; call: ActiveCall }
+  | { type: 'new_call'; call: ActiveCall; repeat?: boolean }
   | { type: 'ack'; call_id: number }
   | { type: 'unassigned_signal'; signal: WsUnassignedSignal }
   | { type: 'unassigned_removed'; ev1527_code: number };

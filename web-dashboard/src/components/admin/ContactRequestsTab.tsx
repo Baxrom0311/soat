@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, ApiError } from '../../api/client';
+import { api, ApiError, CONTACT_REQUESTS_LIMIT } from '../../api/client';
 import type { ContactRequest } from '../../api/types';
 import { fmtDate } from './AdminClinicsTab';
 
@@ -82,6 +82,12 @@ export function ContactRequestsTab() {
       </header>
 
       {rowError && <p className="form-error">{rowError}</p>}
+      {requests.length >= CONTACT_REQUESTS_LIMIT && (
+        <p className="hint">
+          Faqat eng so'nggi {CONTACT_REQUESTS_LIMIT} ta so'rov ko'rsatilmoqda — undan
+          eskilari bu ro'yxatga sig'madi.
+        </p>
+      )}
 
       {loadError ? (
         <div className="form-error">

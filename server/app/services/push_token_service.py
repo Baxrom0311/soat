@@ -30,6 +30,18 @@ from app.repositories import push_token_repo
 # Expo's documented shapes: ExponentPushToken[...] and the newer ExpoPushToken[...].
 _EXPO_TOKEN_RE = re.compile(r"^Expo(nent)?PushToken\[[A-Za-z0-9_-]{1,128}\]$")
 
+# FCM registration tokens, which is what the Flutter app sends in the same field
+# (push_service routes on the shape). This check was written a month before FCM support
+# and never widened, so every Flutter phone was answered 422 and -- because the app only
+# logs that -- silently never registered for push at all.
+#
+# Google documents no format, only "opaque string", so this is a bound rather than a
+# grammar: the characters real tokens are made of (base64url plus the ':' that separates
+# the instance id) and a length range around the ~150-250 seen in practice, capped well
+# under what the unique index on the column can hold. Brackets are outside the set, so a
+# malformed Expo token cannot slip through as an FCM one.
+_FCM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_:.\-]{32,1024}$")
+
 # One row per physical device a nurse actually carries. A generous ceiling that still
 # bounds the Expo fan-out per clinic.
 MAX_TOKENS_PER_STAFF = 10
@@ -37,7 +49,7 @@ MAX_TOKENS_PER_STAFF = 10
 
 def _validate(token: str) -> str:
     token = token.strip()
-    if not _EXPO_TOKEN_RE.match(token):
+    if not (_EXPO_TOKEN_RE.match(token) or _FCM_TOKEN_RE.match(token)):
         raise Invalid("Push token formati noto'g'ri")
     return token
 

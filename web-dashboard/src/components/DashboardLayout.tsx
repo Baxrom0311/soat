@@ -98,7 +98,7 @@ export function DashboardLayout() {
   const pathParts = location.pathname.split('/').filter(Boolean);
   const currentSubPath = pathParts[1] || 'calls';
   const validTabs: TabKey[] = ['calls', 'devices', 'rooms', 'staff', 'billing'];
-  const tab: TabKey = validTabs.includes(currentSubPath as TabKey)
+  const requestedTab: TabKey = validTabs.includes(currentSubPath as TabKey)
     ? (currentSubPath as TabKey)
     : 'calls';
 
@@ -110,6 +110,9 @@ export function DashboardLayout() {
   const notice = useBillingNotice(token, setBlocked);
 
   const isAdmin = session?.role === 'admin';
+  // /app/billing typed by hand (or kept in a bookmark) by a nurse used to render an
+  // empty page: the tab is admin-only and nothing else claimed the URL.
+  const tab: TabKey = requestedTab === 'billing' && !isAdmin ? 'calls' : requestedTab;
   const userName = session?.name ?? '';
   const userRole = session?.role ?? '';
 

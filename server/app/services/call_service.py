@@ -9,7 +9,10 @@ fail the response to the calling ESP32 device.
 
 Ingestion is deduplicated per room under a Postgres advisory lock: a press while the
 room already has an active call returns that existing call (deduplicated=true) with no
-new row, push, or broadcast. A client-supplied press_id additionally makes firmware
+new row. Inside REPEAT_PRESS_REALERT_AFTER_SECONDS of the call's last alert that is all
+-- it is the same press arriving again -- but past it the press re-alerts phones and
+boards for the SAME call, because a patient pressing again minutes or hours later is
+asking again. A client-supplied press_id additionally makes firmware
 retries idempotent regardless of how much later they land (lost-response + late retry
 must not create a phantom call). There is deliberately no further time-window fallback
 once the active call is gone (acknowledged) -- a new press at that point is a genuinely
@@ -21,13 +24,21 @@ threadpool via run_in_threadpool so a button press can never stall the event loo
 and with it every other request and websocket -- for the duration of a bcrypt check.
 """
 
+from datetime import datetime, timezone
+
 from fastapi import BackgroundTasks
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
-from app.core.config import CALL_INGEST_RATE_LIMIT_MAX, CALL_INGEST_RATE_LIMIT_WINDOW_SECONDS
+from app.core.config import (
+    CALL_INGEST_RATE_LIMIT_MAX,
+    CALL_INGEST_RATE_LIMIT_WINDOW_SECONDS,
+    REPEAT_PRESS_REALERT_AFTER_SECONDS,
+)
 from app.core.errors import Conflict, Forbidden, NotFound, RateLimited
 from app.core.rate_limit import SlidingWindowLimiter
+from app.enums import CallStatus
+from app.models import Call
 from app.realtime import outbox
 from app.repositories import button_repo, call_repo, device_repo, staff_floor_repo, unassigned_repo
 from app.schemas.call import AckOut, ActiveCallOut, CallCreateOut, HistoryCallOut
@@ -40,6 +51,14 @@ from app.ws_manager import manager
 _ingest_limiter = SlidingWindowLimiter(
     max_events=CALL_INGEST_RATE_LIMIT_MAX, window_seconds=CALL_INGEST_RATE_LIMIT_WINDOW_SECONDS
 )
+
+
+def _room_number_and_floor(call: Call) -> tuple[str, int]:
+    """Where a call came from: its room as it is now, or -- once the room has been
+    deleted -- what the call itself recorded at the time (migration 0014)."""
+    if call.room is not None:
+        return call.room.room_number, call.room.floor
+    return call.room_number or "?", call.floor if call.floor is not None else 0
 
 
 def _ingest_sync(
@@ -106,6 +125,9 @@ def _ingest_sync(
     existing = None
     if press_id:
         existing = call_repo.get_by_press_id(db, device.clinic_id, press_id)
+    # A press_id match is the SAME press arriving again, however late -- never a reason
+    # to alert twice. Only a different press on a still-open call can re-alert below.
+    firmware_retry = existing is not None
     if existing is None:
         # The only real dedupe case left after press_id: a call is already active for
         # this room (RF retransmit / mashed button while nobody has acknowledged yet).
@@ -116,22 +138,79 @@ def _ingest_sync(
         # broadcast. Removed: a spurious extra call is far safer than a missed one.
         existing = call_repo.get_active_by_room(db, device.clinic_id, room.id)
     if existing is not None:
-        # Fold the repeat press into the existing call: no new row, no push, no broadcast.
+        # Fold the repeat press into the existing call: never a new row.
         # Room/floor come from the existing call's OWN room, not the just-resolved
         # `room` above: a press_id match can be an old call whose button has since
         # been rebound to a different room, and the response must describe the call
         # actually being referenced, not wherever the button currently points.
+        room_number, floor = _room_number_and_floor(existing)
         out = CallCreateOut(
             call_id=existing.id,
-            room_number=existing.room.room_number,
-            floor=existing.room.floor,
+            room_number=room_number,
+            floor=floor,
             created_at=existing.created_at,
             deduplicated=True,
         )
+        event = None
+        event_id = None
+        now = datetime.now(timezone.utc)
+        last_alert = existing.last_alerted_at or existing.created_at
+        if (
+            not firmware_retry
+            and existing.status == CallStatus.ACTIVE
+            and (now - last_alert).total_seconds() >= REPEAT_PRESS_REALERT_AFTER_SECONDS
+            # Acknowledging does not take the room lock, so the row read above may
+            # already be answered. One conditional UPDATE decides it: no match means
+            # a nurse got there first, and announcing the call again after its "ack"
+            # would put an answered call back on every board.
+            and call_repo.claim_realert(db, existing.id, previous=existing.last_alerted_at, now=now)
+        ):
+            # The patient is asking AGAIN: the call has been open, and quiet, for longer
+            # than any RF retransmit or mashed button explains. Folding this away as
+            # well left a room deaf from the moment re-notification gave up until the
+            # call expired -- up to ten hours in which pressing the button did nothing.
+            # Same call, same outbox path as the first alert, so the push is exactly as
+            # transactional and as retried. last_alerted_at moves under the room lock,
+            # so a held button or two receivers hearing one press alert once per window.
+            waited = int((now - existing.created_at).total_seconds())
+            event = {
+                "type": "new_call",
+                # Lets a client tell "this call is asking again" from a call it has
+                # simply not seen yet; older clients ignore the field.
+                "repeat": True,
+                "call": {
+                    "call_id": existing.id,
+                    "room_number": room_number,
+                    "floor": floor,
+                    "created_at": existing.created_at,
+                    "status": existing.status,
+                },
+            }
+            event_id = outbox.record(
+                db,
+                device.clinic_id,
+                event,
+                floor=floor,
+                push={
+                    "kind": "new_call",
+                    "call_id": existing.id,
+                    "room_number": room_number,
+                    "floor": floor,
+                    "waited_seconds": waited,
+                },
+            )
         db.commit()  # persists the last_seen_at bump and releases the room lock
-        return out, device.clinic_id, None, None
+        return out, device.clinic_id, event, event_id
 
-    call = call_repo.create(db, device.clinic_id, room_id=room.id, device_id=device.id, press_id=press_id)
+    call = call_repo.create(
+        db,
+        device.clinic_id,
+        room_id=room.id,
+        device_id=device.id,
+        press_id=press_id,
+        room_number=room.room_number,
+        floor=room.floor,
+    )
     db.flush()
     db.refresh(call)
 
@@ -222,8 +301,9 @@ def call_history(
     return [
         HistoryCallOut(
             call_id=call.id,
-            room_number=room.room_number,
-            floor=room.floor,
+            # The room as it is now, or what the call recorded if the room is gone.
+            room_number=room.room_number if room is not None else (call.room_number or "?"),
+            floor=room.floor if room is not None else (call.floor if call.floor is not None else 0),
             status=call.status,
             device_id=device.device_id if device is not None else None,
             created_at=call.created_at,
@@ -241,7 +321,7 @@ def _ack_sync(
     if call is None:
         raise NotFound("Call not found")
     floors = staff_floor_repo.get_visible_floors(db, staff_id, role)
-    if floors is not None and call.room.floor not in floors:
+    if floors is not None and _room_number_and_floor(call)[1] not in floors:
         raise Forbidden("Call is outside your assigned floors")
     if not call_repo.acknowledge_if_active(
         db, clinic_id, call_id, acknowledged_by=acknowledged_by, staff_id=staff_id

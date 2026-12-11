@@ -22,6 +22,8 @@ import 'calls/calls_feed.dart';
 import 'calls/calls_screen.dart';
 import 'push/push_service.dart';
 import 'settings/settings_store.dart';
+import 'update/app_identity.dart';
+import 'update/update_service.dart';
 import 'wear/wear_service.dart';
 import 'theme/tokens.dart';
 
@@ -182,6 +184,13 @@ class _PreviewAppState extends State<PreviewApp> {
             push: _push,
             api: _api,
             wear: _wear,
+            // Never checked here: the preview harness has no server to ask,
+            // and an update banner is not what anybody opens a preview for.
+            update: UpdateService(
+              api: _api,
+              settings: _settings,
+              identity: AppIdentity.unknown,
+            ),
           )
         : const ColoredBox(color: T.page),
   );

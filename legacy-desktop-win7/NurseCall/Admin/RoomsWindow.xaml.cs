@@ -129,6 +129,14 @@ namespace NurseCall.Admin
                 _error.Text = ex.Message;
                 _error.Visibility = Visibility.Visible;
             }
+            catch (Exception)
+            {
+                // A timeout or a dropped connection is not an ApiException.
+                // Uncaught, it would leave this async handler and take the
+                // whole process -- the ward's alarm -- down with it.
+                _error.Text = "Serverga ulanib bo'lmadi — qayta urinib ko'ring";
+                _error.Visibility = Visibility.Visible;
+            }
         }
     }
 }

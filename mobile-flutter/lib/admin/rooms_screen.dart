@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/client.dart';
 import '../api/models.dart';
+import '../core/room_label.dart';
 import '../theme/tokens.dart';
 import 'admin_screen.dart';
 
@@ -85,7 +86,7 @@ class _RoomRow extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('${room.roomNumber}-xona o‘chirilsinmi?'),
+        title: Text('${roomLabel(room.roomNumber)} o‘chirilsinmi?'),
         // Says what actually breaks. "Are you sure?" tells somebody nothing
         // they can use to decide.
         content: const Text(
@@ -139,7 +140,7 @@ class _RoomRow extends StatelessWidget {
           children: [
             Expanded(
               child: Text(
-                '${room.roomNumber}-xona',
+                roomLabel(room.roomNumber),
                 style: TextStyle(
                   color: p.text1,
                   fontSize: 15,
@@ -207,7 +208,18 @@ class _RoomDialogState extends State<_RoomDialog> {
           TextField(
             controller: _number,
             autofocus: true,
-            decoration: const InputDecoration(labelText: 'Xona raqami'),
+            // The server rejects anything longer (16 characters, which is
+            // twice the longest number any clinic actually uses). Stopping it
+            // at the keyboard is kinder than a 422 after the Save tap.
+            // `counterText: ''` because the counter Flutter adds under a
+            // maxLength field is a third line of type in a dialog that is
+            // already two fields and an error line tall -- at text scale 2.0
+            // it pushes the buttons off the bottom.
+            maxLength: 16,
+            decoration: const InputDecoration(
+              labelText: 'Xona raqami',
+              counterText: '',
+            ),
             onSubmitted: (_) => _submit(),
           ),
           const SizedBox(height: 12),

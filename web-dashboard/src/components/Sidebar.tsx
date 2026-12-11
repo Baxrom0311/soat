@@ -1,6 +1,7 @@
 import type { ReactElement, ReactNode } from 'react';
 import { CollapseIcon, HamburgerIcon, KeyIcon, LogoIcon, LogoutIcon } from './Icons';
 import { ThemeToggle } from './ThemeToggle';
+import { roleLabel } from '../lib/format';
 
 export type NavItem = {
   key: string;
@@ -121,7 +122,7 @@ export function Sidebar({
           <div className="sidebar-user">
             <span className="sidebar-user-text">
               <span className="sidebar-user-name">{userName}</span>
-              <span className="sidebar-user-role">{userRole}</span>
+              <span className="sidebar-user-role">{roleLabel(userRole)}</span>
             </span>
           </div>
           <div className="sidebar-actions">

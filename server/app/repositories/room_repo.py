@@ -34,10 +34,18 @@ def create(db: Session, clinic_id: int, *, room_number: str, floor: int) -> Room
 
 
 def delete(db: Session, room: Room) -> None:
+    """Deletes the room and the buttons bound to it -- a button with no room rings
+    nowhere -- and nothing else.
+
+    It used to delete the room's calls too, which meant removing a room silently
+    destroyed the ward's record of every call ever made from it. The schema now keeps
+    them (migration 0014: calls.room_id is ON DELETE SET NULL and each call carries its
+    own room_number/floor), the same rule 0008 gave devices. Calls still open in the
+    room are closed by the caller first -- see room_service.delete_room.
+    """
     from sqlalchemy import delete as delete_stmt
 
-    from app.models import Button, Call
+    from app.models import Button
 
     db.execute(delete_stmt(Button).where(Button.room_id == room.id))
-    db.execute(delete_stmt(Call).where(Call.room_id == room.id))
     db.delete(room)

@@ -33,6 +33,8 @@ describe('WallGrid', () => {
     const { container } = render(<WallGrid calls={mk(18)} now={NOW} />);
     expect(container.querySelectorAll('.call-card').length).toBe(11);
     expect(screen.getByText('+7')).toBeTruthy();
-    expect(screen.getByText(/eng qadimgisi/)).toBeTruthy();
+    // mk(18): the 7 hidden calls are 7..1 minutes old, so the oldest hidden one is 7:00.
+    // It used to print the NEWEST hidden one (1:00) under the words "the oldest".
+    expect(screen.getByText(/eng qadimgisi/).textContent).toContain('7:00');
   });
 });

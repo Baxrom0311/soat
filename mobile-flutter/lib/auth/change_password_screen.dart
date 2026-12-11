@@ -68,12 +68,14 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } on ApiException catch (e) {
+      if (!mounted) return;
       setState(
         () => _error = e.isUnauthorized || e.status == 400
             ? 'Joriy parol noto‘g‘ri'
             : e.message,
       );
     } catch (_) {
+      if (!mounted) return;
       setState(() => _error = 'Serverga ulanib bo‘lmadi');
     } finally {
       if (mounted) setState(() => _busy = false);

@@ -32,6 +32,11 @@ namespace NurseCall
         private int? _busyCallId;
         private int? _floorFilter;
         private int _tab;
+        private readonly Action _onFeedChanged;
+        private readonly Action<bool> _onPlayingChanged;
+        private int _refreshQueued;
+        private bool _closed;
+        private int _promptsOpen;
 
         private Grid _shell = null!;
         private Border _navCalls = null!;
@@ -54,14 +59,60 @@ namespace NurseCall
 
             Build();
 
-            _feed.Changed += () => Dispatcher.Invoke(RefreshCallsView);
-            _alarm.PlayingChanged += playing => Dispatcher.Invoke(() => ApplyAlarmWindowState(playing));
+            // Kept in fields so OnClosed can unsubscribe them: the feed and
+            // the alarm outlive this window (signing out and back in builds
+            // a new one around the same two objects).
+            _onFeedChanged = QueueRefresh;
+            _onPlayingChanged = OnAlarmPlayingChanged;
+            _feed.Changed += _onFeedChanged;
+            _alarm.PlayingChanged += _onPlayingChanged;
 
             Closing += OnClosing;
-            Deactivated += (s, e) => { if (_alarm.IsPlaying) Activate(); };
+            Closed += OnClosed;
+            // Not while one of this window's own dialogs (history, the admin
+            // screens) or message boxes (see Prompt) is open: taking
+            // activation back from it would leave nobody able to type in
+            // that dialog for as long as a call rings.
+            Deactivated += (s, e) =>
+            {
+                if (_alarm.IsPlaying && !_closed && OwnedWindows.Count == 0 && _promptsOpen == 0) Activate();
+            };
 
             ShowTab(0);
             _feed.Start(_sessions.Session?.AccessToken);
+        }
+
+        /// <summary>
+        /// The feed raises Changed on timer and thread-pool threads, once a
+        /// second at least. Posted, never a blocking Invoke: Invoke rethrew
+        /// anything the refresh threw on the timer thread (fatal to the
+        /// process), and throws by itself once the dispatcher is shutting
+        /// down. One refresh is queued at a time, so a busy UI thread
+        /// cannot build up a backlog of them.
+        /// </summary>
+        private void QueueRefresh()
+        {
+            if (_closed || Dispatcher.HasShutdownStarted) return;
+            if (System.Threading.Interlocked.Exchange(ref _refreshQueued, 1) == 1) return;
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    System.Threading.Interlocked.Exchange(ref _refreshQueued, 0);
+                    RefreshCallsView();
+                }));
+            }
+            catch
+            {
+                System.Threading.Interlocked.Exchange(ref _refreshQueued, 0);
+            }
+        }
+
+        private void OnAlarmPlayingChanged(bool playing)
+        {
+            if (_closed) return;
+            if (Dispatcher.CheckAccess()) ApplyAlarmWindowState(playing);
+            else Dispatcher.BeginInvoke(new Action(() => { if (!_closed) ApplyAlarmWindowState(playing); }));
         }
 
         // --------------------------------------------------------------- shell
@@ -209,6 +260,12 @@ namespace NurseCall
             column.Children.Add(_statsText);
 
             var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            // The cards belong to the panel that is about to be replaced.
+            // Forgetting them with it is what makes RefreshCallsView build
+            // fresh ones for the new panel; kept, every call already on the
+            // board was "already has a card" and the rebuilt tab came up
+            // empty while those patients were still waiting.
+            _cards.Clear();
             _cardsPanel = new WrapPanel { Margin = new Thickness(20, 8, 20, 8) };
             scroll.Content = _cardsPanel;
             // Window resize changes how many columns fit; SizeChanged is
@@ -245,6 +302,24 @@ namespace NurseCall
             _floorFilter == null ? _feed.Calls : _feed.Calls.Where(c => c.Floor == _floorFilter);
 
         private void RefreshCallsView()
+        {
+            if (_closed) return;
+            try
+            {
+                RefreshCallsViewCore();
+            }
+            finally
+            {
+                // Whatever went wrong drawing the board, the alarm still
+                // follows the feed. Unhandled UI exceptions are logged and
+                // swallowed now (App.InstallCrashHandlers), so a refresh
+                // that throws every second would otherwise mean an alarm
+                // that never starts -- or one that never stops.
+                SyncAlarm();
+            }
+        }
+
+        private void RefreshCallsViewCore()
         {
             if (_clinicLabel != null)
             {
@@ -306,14 +381,16 @@ namespace NurseCall
                 var typical = NurseCall.Core.AnswerLabelFormatter.Format(_feed.Stats.TypicalAnswer);
                 _statsText.Text = $"Bugun javob berilgan: {_feed.Stats.AnsweredToday}    O'rtacha javob vaqti: {typical}";
             }
-
-            SyncAlarm();
         }
 
         private void RebuildFloorFilter()
         {
             _floorFilterPanel.Children.Clear();
             var floors = _feed.Calls.Select(c => c.Floor).Distinct().OrderBy(f => f).ToList();
+            // Before the early return, and before Visible() is next read: a
+            // filter nobody can see or clear any more must not go on hiding
+            // calls (see FloorFilter.Normalize).
+            _floorFilter = FloorFilter.Normalize(_floorFilter, floors);
             if (floors.Count <= 1) return;
 
             _floorFilterPanel.Children.Add(FloorChip("Barchasi", null));
@@ -343,16 +420,22 @@ namespace NurseCall
 
         private async System.Threading.Tasks.Task AcknowledgeAsync(int callId)
         {
-            _busyCallId = callId;
-            RefreshCallsView();
             try
             {
+                // Inside the try: if drawing the busy state throws, the
+                // finally below still clears it instead of leaving the card
+                // stuck on "Yuborilmoqda..." with its button disabled.
+                _busyCallId = callId;
+                RefreshCallsView();
                 await _feed.AcknowledgeAsync(callId).ConfigureAwait(true);
             }
             catch
             {
-                MessageBox.Show(this, "Qabul qilinmadi — qayta urinib ko'ring", "NurseCall",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!_closed)
+                {
+                    Prompt("Qabul qilinmadi — qayta urinib ko'ring", "NurseCall",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }
             finally
             {
@@ -415,6 +498,8 @@ namespace NurseCall
             };
             signOut.Click += (s, e) =>
             {
+                // Closing a signed-out window is what sends the app back to
+                // the login window -- see App.AfterMainClosed.
                 _alarm.Stop();
                 _feed.Reset();
                 _sessions.SignOut();
@@ -464,6 +549,26 @@ namespace NurseCall
         // ------------------------------------------------------------- window
 
         /// <summary>
+        /// A message box owned by this window. Counted while it is up so the
+        /// Deactivated handler leaves it alone: a Win32 message box is not
+        /// in OwnedWindows, and taking activation back from it on every
+        /// click meant the question could not be answered from the keyboard
+        /// for as long as a call was ringing.
+        /// </summary>
+        private MessageBoxResult Prompt(string text, string caption, MessageBoxButton buttons, MessageBoxImage icon)
+        {
+            _promptsOpen++;
+            try
+            {
+                return MessageBox.Show(this, text, caption, buttons, icon);
+            }
+            finally
+            {
+                _promptsOpen--;
+            }
+        }
+
+        /// <summary>
         /// This process *is* the ward's alarm, so closing asks first and
         /// offers to minimise instead -- ported from
         /// mobile-flutter/lib/desktop/desktop_window.dart's onWindowClose.
@@ -471,12 +576,29 @@ namespace NurseCall
         private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
         {
             if (!_sessions.IsSignedIn) return; // sign-out already asked for this close
-            var result = MessageBox.Show(this,
+            var result = Prompt(
                 "Yopilsa, bu kompyuter chaqiruvlarda signal bermaydi. Oyna kichraytirilsa, signal ishlashda davom etadi.",
                 "Dasturni yopasizmi?", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
             if (result == MessageBoxResult.Yes) return; // let it close
+            // The session was rejected while the question was on screen:
+            // this board has nothing left to show, whatever was answered.
+            if (!_sessions.IsSignedIn) return;
             e.Cancel = true;
             if (result == MessageBoxResult.No) WindowState = WindowState.Minimized;
+        }
+
+        /// <summary>
+        /// Stops everything this window started. The feed's timers used to
+        /// keep firing into a window that no longer existed (and into a
+        /// dispatcher that was shutting down).
+        /// </summary>
+        private void OnClosed(object? sender, EventArgs e)
+        {
+            _closed = true;
+            _feed.Changed -= _onFeedChanged;
+            _alarm.PlayingChanged -= _onPlayingChanged;
+            _feed.Stop();
+            _alarm.Stop();
         }
 
         /// <summary>

@@ -12,23 +12,39 @@ import 'desktop/desktop.dart';
 import 'desktop/desktop_alarm.dart';
 import 'desktop/desktop_window.dart';
 import 'settings/settings_store.dart';
+import 'update/app_identity.dart';
+import 'update/update_screen.dart';
+import 'update/update_service.dart';
 import 'wear/wear_service.dart';
 import 'push/push_service.dart';
 import 'splash/video_splash_screen.dart';
 import 'theme/app_icons.dart';
 import 'theme/tokens.dart';
 
-/// Lets the Windows close button show its dialog over whatever screen is open.
+/// Lets the desk builds' close button show its dialog over whatever screen is
+/// open.
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (isDesktop) {
-    await DesktopWindow(navigatorKey).init();
+    // Set up before the first frame, but never *awaited* before it.
+    //
+    // The Linux runner shows its window on Flutter's first frame
+    // (linux/runner/my_application.cc), so anything awaited ahead of runApp()
+    // holds the window back entirely. That is not theoretical: on a ward PC
+    // with no sound card, GStreamer never returns from loading the chime, and
+    // the app ran for minutes with no window and nothing in the log. macOS had
+    // the same shape of problem with its notification-permission dialog.
+    //
+    // The backend is registered synchronously, so a call arriving in the first
+    // seconds still reaches the alarm; DesktopAlarm.start waits for the sound
+    // itself.
     final alarm = DesktopAlarm();
-    await alarm.init();
     AlarmService.instance.backend = alarm;
     desktopAlarm = alarm;
+    unawaited(alarm.init());
+    unawaited(DesktopWindow(navigatorKey).init());
   }
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   SystemChrome.setSystemUIOverlayStyle(
@@ -51,9 +67,44 @@ class _NurseCallAppState extends State<NurseCallApp> {
   late final PushService _push;
   late final SettingsStore _settings;
   late final WearService _wear;
+  late final UpdateService _update;
   String? _watchToken;
   Timer? _watchRetry;
+  bool _wasSignedIn = false;
+
+  /// What the watch should hold for the current session; null for the demo
+  /// and for nobody. See [watchTokenFor].
+  String? get _tokenForWatch {
+    final session = _sessions.session;
+    return watchTokenFor(
+      accessToken: session?.accessToken,
+      isGuest: session?.isGuest ?? false,
+    );
+  }
+
   bool _splashDone = false;
+
+  /// Asks the native side who we are, tells the API client so every request
+  /// carries it, then asks the server what it thinks of this version.
+  /// Lets the nurse past the blocking screen to the calls list. The server
+  /// still refuses this build everything except the alerting path, so what
+  /// she reaches is a working calls list and a warning line -- see
+  /// UpdateScreen.onShowCalls.
+  bool _blockDismissed = false;
+
+  /// The session restore, held so the update check can wait for it.
+  Future<void>? _restoring;
+
+  Future<void> _startUpdateCheck() async {
+    final identity = await AppIdentity.detect();
+    _api.setIdentity(identity);
+    _update.identity = identity;
+    // The confirmation probe needs the stored session; asking before it is
+    // restored can only produce a 401, and then nothing would ask again for
+    // six hours.
+    await _restoring;
+    await _update.check();
+  }
 
   @override
   void initState() {
@@ -67,6 +118,15 @@ class _NurseCallAppState extends State<NurseCallApp> {
     _settings.load();
     _push = PushService(_api);
     _wear = WearService();
+    _update = UpdateService(
+      api: _api,
+      settings: _settings,
+      identity: AppIdentity.unknown,
+    )..addListener(_onSession);
+    // The 426 the server answers to an outdated build, routed into the update
+    // state from the one place every response passes through.
+    _api.onUpgradeRequired = _update.noteUpgradeRequired;
+
     _feed = CallsFeed(
       _api,
       onUnauthorized: _sessions.signOut,
@@ -74,22 +134,39 @@ class _NurseCallAppState extends State<NurseCallApp> {
       onSnapshot: _push.reconcile,
     );
     _sessions.beforeSignOut = () async {
+      // Read before anything is cleared: only a real session was ever handed
+      // to the watch, so only a real session is taken back from it. Leaving
+      // the demo must not sign out a watch a nurse is wearing.
+      final watchHadSession = _tokenForWatch != null && !isDesktop;
       _watchToken = null;
       _feed.reset();
-      await Future.wait([_push.unregister(), _wear.signOutWatch()]);
+      await Future.wait([
+        _push.unregister(),
+        if (watchHadSession) _wear.signOutWatch(),
+      ]);
     };
     _watchRetry = Timer.periodic(const Duration(minutes: 1), (_) {
       if (isDesktop) return;
-      final token = _sessions.session?.accessToken;
+      final token = _tokenForWatch;
       if (token != null && !_wear.state.tokenSent) _wear.sendToken(token);
     });
     _push.onCallTapped = (_) => _feed.refresh();
+    // The alert posted while the app is open is silent; the feed is what
+    // rings, so it is told at once rather than at its next poll.
+    _push.onForegroundCall = _feed.refresh;
     _sessions.addListener(_onSession);
-    _sessions.restore().then((_) {
-      if (_sessions.isSignedIn && !_feed.isRunning) {
-        _feed.start(token: _sessions.session?.accessToken);
-      }
-    });
+    _restoring = _sessions.restore()
+      ..then((_) {
+        if (_sessions.isSignedIn && !_feed.isRunning) {
+          _feed.start(token: _sessions.session?.accessToken);
+        }
+      });
+    // After _restoring is assigned, because the check waits on it. Not
+    // awaited: nothing on the path to the first frame may wait on the network
+    // -- on Linux the window is only mapped once Flutter paints, and on any
+    // platform a slow answer here would be a slow launch for a nurse who
+    // needs the calls list.
+    unawaited(_startUpdateCheck());
   }
 
   @override
@@ -111,18 +188,40 @@ class _NurseCallAppState extends State<NurseCallApp> {
   /// slow network never delays the screen the nurse is waiting for.
   void _onSession() {
     final token = _sessions.session?.accessToken;
-    if (token != _watchToken) {
-      _watchToken = token;
-      if (token != null && !isDesktop) _wear.sendToken(token);
+    final isGuest = _sessions.session?.isGuest ?? false;
+    final forWatch = _tokenForWatch;
+    if (forWatch != _watchToken) {
+      _watchToken = forWatch;
+      if (forWatch != null && !isDesktop) _wear.sendToken(forWatch);
     }
     if (token != null && !_feed.isRunning) {
       _feed.start(token: token);
     }
-    // No push on Windows: the desk build hears calls over the live socket and
-    // rings itself, so there is no Firebase token to register.
+    // No push on a desk. Firebase Messaging exists on none of Windows, macOS
+    // or Linux, so the desk build hears calls over the live socket and rings
+    // itself; there is no Firebase token to register. None for the demo
+    // either: there is no account to register a phone under.
     _push.setWanted(
-      !isDesktop && token != null && _settings.loaded && _settings.pushEnabled,
+      !isDesktop &&
+          token != null &&
+          !isGuest &&
+          _settings.loaded &&
+          _settings.pushEnabled,
     );
+    // A session that ends -- signed out, or rejected by the server -- must
+    // not leave the history or the clinic settings sitting on top of the
+    // welcome screen, still showing the last nurse's data.
+    final signedIn = _sessions.isSignedIn;
+    if (_wasSignedIn && !signedIn) {
+      navigatorKey.currentState?.popUntil((route) => route.isFirst);
+    }
+    // A fresh sign-in is the first moment the version check can be confirmed:
+    // the confirmation probe is authenticated, so before this it could only
+    // answer 401 and left the question open.
+    if (!_wasSignedIn && signedIn && _update.needsRecheck) {
+      unawaited(_update.check(force: true));
+    }
+    _wasSignedIn = signedIn;
     if (mounted) setState(() {});
   }
 
@@ -160,6 +259,18 @@ class _NurseCallAppState extends State<NurseCallApp> {
             )
           : !_sessions.restored
           ? const _Splash()
+          // Only when the server said so on this cold start. A 426 that
+          // arrives later sets the same state but not this flag, so a nurse
+          // already watching a waiting call keeps watching it and gets a
+          // warning line on the calls screen instead of losing it.
+          : _update.blockedAtStartup && !_blockDismissed
+          ? UpdateScreen(
+              status: _update.status,
+              onAction: () => AppIdentity.openUrl(_update.status.actionUrl),
+              onShowCalls: _sessions.isSignedIn
+                  ? () => setState(() => _blockDismissed = true)
+                  : null,
+            )
           : _sessions.isSignedIn
           ? CallsScreen(
               feed: _feed,
@@ -168,6 +279,7 @@ class _NurseCallAppState extends State<NurseCallApp> {
               push: _push,
               api: _api,
               wear: _wear,
+              update: _update,
             )
           : WelcomeScreen(sessions: _sessions),
     );

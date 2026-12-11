@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -24,7 +25,25 @@ class _LoginScreenState extends State<LoginScreen> {
   String? _error;
 
   @override
+  void initState() {
+    super.initState();
+    // The error banner used to survive the correction it was asking for: after
+    // "Email manzili noto'g'ri" a nurse could fix the address and still be
+    // staring at the red message until she pressed the button again (seen on a
+    // real device). An edit is the start of a new attempt, so the verdict on
+    // the previous one goes away with the first keystroke.
+    _email.addListener(_clearErrorOnEdit);
+    _password.addListener(_clearErrorOnEdit);
+  }
+
+  void _clearErrorOnEdit() {
+    if (_error != null && mounted) setState(() => _error = null);
+  }
+
+  @override
   void dispose() {
+    _email.removeListener(_clearErrorOnEdit);
+    _password.removeListener(_clearErrorOnEdit);
     _email.dispose();
     _password.dispose();
     super.dispose();
@@ -60,12 +79,14 @@ class _LoginScreenState extends State<LoginScreen> {
         Navigator.pop(context);
       }
     } on ApiException catch (e) {
+      if (!mounted) return;
       setState(
         () => _error = e.isUnauthorized
             ? 'Email yoki parol noto‘g‘ri'
             : e.message,
       );
     } catch (_) {
+      if (!mounted) return;
       setState(
         () => _error = 'Serverga ulanib bo‘lmadi. Internetni tekshiring.',
       );
@@ -115,7 +136,9 @@ class _LoginScreenState extends State<LoginScreen> {
                 shape: BoxShape.circle,
                 gradient: RadialGradient(
                   colors: [
-                    const Color(0xFF00E5FF).withValues(alpha: isDark ? 0.12 : 0.06),
+                    const Color(
+                      0xFF00E5FF,
+                    ).withValues(alpha: isDark ? 0.12 : 0.06),
                     Colors.transparent,
                   ],
                 ),
@@ -126,7 +149,10 @@ class _LoginScreenState extends State<LoginScreen> {
           SafeArea(
             child: Center(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 8,
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -148,17 +174,15 @@ class _LoginScreenState extends State<LoginScreen> {
                           ),
                           boxShadow: [
                             BoxShadow(
-                              color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.06),
+                              color: Colors.black.withValues(
+                                alpha: isDark ? 0.35 : 0.06,
+                              ),
                               blurRadius: 18,
                               offset: const Offset(0, 4),
                             ),
                           ],
                         ),
-                        child: const Center(
-                          child: AppLogo(
-                            size: 40,
-                          ),
-                        ),
+                        child: const Center(child: AppLogo(size: 40)),
                       ),
                     ),
 
@@ -217,7 +241,14 @@ class _LoginScreenState extends State<LoginScreen> {
                           ),
                           const SizedBox(height: 10),
                           SizedBox(
-                            height: 52,
+                            // As tall as the two lines of type inside it. A
+                            // fixed 52 was that height at the default font
+                            // size only: turn the phone's font up and the
+                            // saved account's email no longer fitted, so the
+                            // row carried an overflow stripe. 22 + 30 is the
+                            // same 52 at scale 1.0.
+                            height:
+                                MediaQuery.textScalerOf(context).scale(22) + 30,
                             child: ListView.separated(
                               scrollDirection: Axis.horizontal,
                               itemCount: widget.sessions.savedAccounts.length,
@@ -334,44 +365,47 @@ class _LoginScreenState extends State<LoginScreen> {
                             ],
                           ),
 
-                          const SizedBox(height: 12),
-
-                          // Quick Preset chips
-                          Row(
-                            children: [
-                              Text(
-                                'Tezkor sinash:',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: isDark
-                                      ? const Color(0xFF94A3B8)
-                                      : p.text3,
+                          // Quick Preset chips. Debug builds only: these are
+                          // a developer's shortcut, and a shipped login form
+                          // must not print account names and passwords on
+                          // itself, whether or not such accounts exist.
+                          if (kDebugMode) const SizedBox(height: 12),
+                          if (kDebugMode)
+                            Row(
+                              children: [
+                                Text(
+                                  'Tezkor sinash:',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: isDark
+                                        ? const Color(0xFF94A3B8)
+                                        : p.text3,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(width: 8),
-                              _presetChip(
-                                label: 'Hamshira',
-                                icon: Icons.person_rounded,
-                                isDark: isDark,
-                                p: p,
-                                onTap: () => _fillPreset(
-                                  'nurse@example.com',
-                                  'nurse123',
+                                const SizedBox(width: 8),
+                                _presetChip(
+                                  label: 'Hamshira',
+                                  icon: Icons.person_rounded,
+                                  isDark: isDark,
+                                  p: p,
+                                  onTap: () => _fillPreset(
+                                    'nurse@example.com',
+                                    'nurse123',
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(width: 6),
-                              _presetChip(
-                                label: 'Admin',
-                                icon: Icons.admin_panel_settings_rounded,
-                                isDark: isDark,
-                                p: p,
-                                onTap: () => _fillPreset(
-                                  'admin@example.com',
-                                  'admin123',
+                                const SizedBox(width: 6),
+                                _presetChip(
+                                  label: 'Admin',
+                                  icon: Icons.admin_panel_settings_rounded,
+                                  isDark: isDark,
+                                  p: p,
+                                  onTap: () => _fillPreset(
+                                    'admin@example.com',
+                                    'admin123',
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
+                              ],
+                            ),
                         ],
                       ),
                     ),
@@ -425,7 +459,9 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                         boxShadow: [
                           BoxShadow(
-                            color: const Color(0xFF00E5FF).withValues(alpha: 0.35),
+                            color: const Color(
+                              0xFF00E5FF,
+                            ).withValues(alpha: 0.35),
                             blurRadius: 18,
                             offset: const Offset(0, 4),
                           ),
@@ -631,8 +667,8 @@ class _LoginScreenState extends State<LoginScreen> {
         decoration: BoxDecoration(
           color: isSelected
               ? (isDark
-                  ? const Color(0xFF1E2D4A)
-                  : T.sky500.withValues(alpha: 0.15))
+                    ? const Color(0xFF1E2D4A)
+                    : T.sky500.withValues(alpha: 0.15))
               : (isDark ? const Color(0xFF131D2F) : p.card),
           borderRadius: BorderRadius.circular(14),
           border: Border.all(

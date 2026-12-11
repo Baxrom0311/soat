@@ -2,7 +2,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import Conflict, Invalid, NotFound
-from app.core.security import hash_password
+from app.core.security import hash_password, validate_new_password
 from app.enums import StaffRole
 from app.models import Staff
 from app.repositories import push_token_repo, staff_floor_repo, staff_repo
@@ -26,8 +26,7 @@ def create_staff(
 ) -> Staff:
     if role not in (StaffRole.ADMIN, StaffRole.NURSE):
         raise Invalid("role must be 'admin' or 'nurse'")
-    if len(password) < 8:
-        raise Invalid("Password must be at least 8 characters")
+    validate_new_password(password)
     if staff_repo.get_by_email(db, email):
         raise Conflict("Email already registered")
 
@@ -81,8 +80,7 @@ def update_staff(
     if role is not None:
         staff.role = role
     if password is not None:
-        if len(password) < 8:
-            raise Invalid("Password must be at least 8 characters")
+        validate_new_password(password)
         staff.password_hash = hash_password(password)
         revoke_staff_sessions(db, staff.id)
     if floors is not None:

@@ -87,6 +87,17 @@ class StaffScreen extends StatelessWidget {
   }
 }
 
+/// The floors offered in the assignment dialog: every floor that has a room,
+/// plus any the nurse is already assigned to.
+///
+/// The second part matters. Floors used to come from the rooms alone, so an
+/// assignment to a floor whose rooms had since been removed was ticked but
+/// not shown -- it could not be unticked, it was saved back unchanged, and a
+/// nurse whose only floor it was went on receiving nothing while the dialog
+/// read "every floor".
+List<int> floorChoices(Iterable<int> roomFloors, Iterable<int> assigned) =>
+    {...roomFloors, ...assigned}.toList()..sort();
+
 class _StaffRow extends StatelessWidget {
   const _StaffRow({
     required this.staff,
@@ -105,7 +116,7 @@ class _StaffRow extends StatelessWidget {
     } catch (_) {
       rooms = const [];
     }
-    final floors = {for (final r in rooms) r.floor}.toList()..sort();
+    final floors = floorChoices([for (final r in rooms) r.floor], staff.floors);
     if (!context.mounted) return;
     if (floors.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(

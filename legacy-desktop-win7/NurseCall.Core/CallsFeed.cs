@@ -21,6 +21,16 @@ namespace NurseCall.Calls
     /// Demo mode (the phone app's onboarding walkthrough) is intentionally
     /// not ported -- a ward PC's legacy client has no onboarding flow to
     /// demonstrate.
+    ///
+    /// On Windows 7 the socket cannot exist at all (see
+    /// <see cref="LiveSocket"/>), so there the 5-second fallback poll is
+    /// permanently the delivery mechanism. That is why the poll must never
+    /// be able to starve itself: at most one list request is in flight at a
+    /// time, and a request that fails or times out always marks the server
+    /// unreachable.
+    ///
+    /// Lives in NurseCall.Core (it has no WPF in it) so it is compiled and
+    /// tested on every machine, not only on Windows.
     /// </summary>
     public class CallsFeed : IDisposable
     {
@@ -35,7 +45,18 @@ namespace NurseCall.Calls
         private long _generation;
         private long _refreshSequence;
         private bool _stopped = true;
+        /// <summary>
+        /// Touched from the UI thread (acknowledge), from the thread pool
+        /// (the ack's continuation) and from whichever thread a refresh
+        /// lands on -- always under <see cref="_gate"/>.
+        /// </summary>
         private readonly HashSet<int> _pendingAcks = new HashSet<int>();
+        private readonly object _gate = new object();
+
+        // At most one list request per generation is in flight -- see RunRefreshAsync.
+        private bool _refreshInFlight;
+        private long _refreshInFlightGeneration;
+        private bool _refreshAgain;
 
         private Timer? _poll;
         private Timer? _tick;
@@ -94,7 +115,7 @@ namespace NurseCall.Calls
         private void StartPolling(TimeSpan every)
         {
             _poll?.Dispose();
-            _poll = new Timer(_ => { _ = RefreshAsync(); }, null, every, every);
+            _poll = new Timer(_ => { _ = RunRefreshAsync(rerunIfBusy: false); }, null, every, every);
         }
 
         private void ConnectSocket(string token)
@@ -120,6 +141,9 @@ namespace NurseCall.Calls
             _socket.Connect(token);
         }
 
+        /// <summary>Hands a renewed session token to the socket, for its next reconnect.</summary>
+        public void UpdateToken(string token) => _socket?.UpdateToken(token);
+
         public void Stop()
         {
             _stopped = true;
@@ -141,7 +165,7 @@ namespace NurseCall.Calls
         {
             Stop();
             Calls = new List<Call>();
-            _pendingAcks.Clear();
+            lock (_gate) _pendingAcks.Clear();
             ClinicName = null;
             Notice = null;
             Stats = ShiftStats.Empty;
@@ -150,12 +174,72 @@ namespace NurseCall.Calls
             Changed?.Invoke();
         }
 
-        public async Task RefreshAsync()
+        /// <summary>
+        /// Re-reads the list now. If a request is already in flight this
+        /// does not start a second one, but it does make sure one more runs
+        /// as soon as that one returns: whatever prompted this call (a
+        /// socket event, a failed acknowledge) may be newer than the answer
+        /// already on its way.
+        /// </summary>
+        public Task RefreshAsync() => RunRefreshAsync(rerunIfBusy: true);
+
+        /// <summary>
+        /// One list request at a time. Every refresh used to start its own
+        /// request and only the newest answer was applied; on a link where
+        /// an answer takes longer than the 5-second poll, each answer was
+        /// therefore superseded before it arrived and the board never
+        /// updated at all. A poll tick that finds a request still in flight
+        /// is now simply skipped (<paramref name="rerunIfBusy"/> false).
+        /// </summary>
+        private async Task RunRefreshAsync(bool rerunIfBusy)
         {
             if (_stopped) return;
             var generation = _generation;
+            lock (_gate)
+            {
+                if (_refreshInFlight && _refreshInFlightGeneration == generation)
+                {
+                    if (rerunIfBusy) _refreshAgain = true;
+                    return;
+                }
+                _refreshInFlight = true;
+                _refreshInFlightGeneration = generation;
+                _refreshAgain = false;
+            }
+
+            var again = false;
+            try
+            {
+                await RefreshOnceAsync(generation).ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    // A request left over from before a Stop()/Start() must
+                    // not clear the flag the new session's request holds.
+                    if (_refreshInFlightGeneration == generation)
+                    {
+                        _refreshInFlight = false;
+                        again = _refreshAgain;
+                        _refreshAgain = false;
+                    }
+                }
+            }
+            if (again && !_stopped && generation == _generation) await RunRefreshAsync(rerunIfBusy: true).ConfigureAwait(false);
+        }
+
+        private async Task RefreshOnceAsync(long generation)
+        {
             var sequence = Interlocked.Increment(ref _refreshSequence);
-            bool Current() => !_stopped && generation == _generation && sequence == _refreshSequence;
+            bool SameSession() => !_stopped && generation == _generation;
+            // The sequence only guards the LIST: an acknowledge bumps it so
+            // that a snapshot taken before the acknowledge cannot put the
+            // card back. It deliberately does not guard the failure paths
+            // below -- a request that failed tells us the server is
+            // unreachable (or the session is dead) no matter what else
+            // happened meanwhile.
+            bool Current() => SameSession() && sequence == _refreshSequence;
             try
             {
                 var list = await _api.ActiveCallsAsync().ConfigureAwait(false);
@@ -170,20 +254,22 @@ namespace NurseCall.Calls
                     if (!activeIds.Contains(old.CallId)) _onAcknowledged?.Invoke(old.CallId);
                 }
                 _onSnapshot?.Invoke(activeIds);
-                Calls = list.Where(c => !_pendingAcks.Contains(c.CallId)).ToList();
+                HashSet<int> pending;
+                lock (_gate) pending = new HashSet<int>(_pendingAcks);
+                Calls = list.Where(c => !pending.Contains(c.CallId)).ToList();
                 Reachable = true;
                 Loading = false;
                 Changed?.Invoke();
             }
             catch (ApiException e) when (e.IsUnauthorized)
             {
-                if (!Current()) return;
+                if (!SameSession()) return;
                 Stop();
                 _onUnauthorized();
             }
             catch
             {
-                if (!Current()) return;
+                if (!SameSession()) return;
                 Reachable = false;
                 Loading = false;
                 Changed?.Invoke();
@@ -245,7 +331,11 @@ namespace NurseCall.Calls
         /// </summary>
         public async Task AcknowledgeAsync(int callId)
         {
-            if (_stopped || !_pendingAcks.Add(callId)) return;
+            if (_stopped) return;
+            lock (_gate)
+            {
+                if (!_pendingAcks.Add(callId)) return;
+            }
 
             var generation = _generation;
             Interlocked.Increment(ref _refreshSequence);
@@ -257,14 +347,14 @@ namespace NurseCall.Calls
                 await _api.AcknowledgeAsync(callId).ConfigureAwait(false);
                 if (_stopped || generation != _generation) return;
                 Interlocked.Increment(ref _refreshSequence);
-                _pendingAcks.Remove(callId);
+                lock (_gate) _pendingAcks.Remove(callId);
                 _onAcknowledged?.Invoke(callId);
                 _ = RefreshStatsAsync();
             }
             catch (Exception e)
             {
                 if (_stopped || generation != _generation) return;
-                _pendingAcks.Remove(callId);
+                lock (_gate) _pendingAcks.Remove(callId);
                 if (e is ApiException ae && ae.IsUnauthorized)
                 {
                     Stop();

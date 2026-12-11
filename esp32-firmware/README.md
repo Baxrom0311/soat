@@ -29,8 +29,10 @@ DATA / OUT                          GPIO27  (RF_RECEIVER_PIN, config.h'da o'zgar
 
 ## config.h sozlash
 
-Loyihada haqiqiy parol/kalitlar bilan `src/config.h` git repoga tushmasligi
-uchun `.gitignore`ga qo'shilgan. Birinchi marta sozlashda:
+Haqiqiy parol/kalitlar bilan `src/config.h` git repoga tushmasligi uchun u
+`esp32-firmware/.gitignore`ga qo'shilgan (git'da faqat `config.h.example`
+turadi; CI ham shu namunani ko'chirib kompilyatsiya qiladi). Birinchi marta
+sozlashda:
 
 ```bash
 cp src/config.h.example src/config.h
@@ -40,7 +42,8 @@ Keyin `src/config.h` ichidagi qiymatlarni to'ldiring:
 
 | Konstantа | Ma'nosi |
 |---|---|
-| `SETUP_AP_PASSWORD` | Birinchi yoqishda ochiladigan sozlash AP'sining (captive-portal) paroli, default `nursecall123` |
+| `SETUP_AP_NAME` | Sozlash AP'sining nomi. Bo'sh bo'lsa `NurseCall-<device_id yoki chip ID>`; to'ldirilsa oxiriga chip ID'ning so'nggi 4 belgisi qo'shiladi (har qurilmada noyob SSID) |
+| `SETUP_AP_PASSWORD` | Sozlash AP'sining (captive-portal) paroli, kamida 8 belgi. Namunadagi qiymat (`CHANGE-ME-setup-password`) faqat o'rin tutuvchi — **albatta o'zgartiring** |
 | `SERVER_HOST` / `SERVER_PORT` | Backend server host va port (production: `443`, HTTPS) |
 | `SERVER_PATH` | API endpoint yo'li (`/api/v1/calls`, backend contract bilan mos) |
 | `DEVICE_KEY` | **IXTIYORIY** (quyidagi "Zero-touch provisioning" bo'limiga qarang). Bo'sh (`""`) qoldirilsa, qurilma o'zi dashboard orqali biriktirilishini kutadi. To'ldirilsa — eski, qo'lda-sozlash oqimi: dashboard'da shu qurilma uchun generatsiya qilingan noyob kalit |
@@ -61,8 +64,9 @@ klinikaga flash qilish mumkin. Birinchi yoqilganda (yoki saqlangan tarmoqqa
 ulanib bo'lmasa) qurilma o'zi WiFi access-point ochadi:
 
 1. Qurilmani tokka ulang. U `NurseCall-<DEVICE_ID>` nomli AP ochadi
-   (masalan `NurseCall-floor2-esp32-01`), parol — `SETUP_AP_PASSWORD`
-   (default `nursecall123`).
+   (masalan `NurseCall-floor2-esp32-01`; `SETUP_AP_NAME` to'ldirilgan bo'lsa
+   `<nom>-<chip ID oxirgi 4 belgisi>`), parol — `config.h`dagi
+   `SETUP_AP_PASSWORD`.
 2. Telefon yoki noutbukdan shu tarmoqqa ulaning — captive-portal sahifasi
    avtomatik ochiladi (ochilmasa brauzerda `192.168.4.1` ga kiring).
 3. "Configure WiFi" tugmasini bosib, klinika WiFi tarmog'ini tanlang va
@@ -71,9 +75,12 @@ ulanib bo'lmasa) qurilma o'zi WiFi access-point ochadi:
    ish rejimiga o'tadi. Keyingi yoqilishlarda portal ochilmaydi — saqlangan
    sozlamalar bilan avtomatik ulanadi.
 
-Agar portal 180 soniya ichida sozlanmasa, qurilma qayta yuklanadi va
-jarayon boshidan boshlanadi (NVS'da eski to'g'ri sozlamalar bo'lsa, ular
-bilan yana urinadi).
+Portal BLOKLAMAYDI: u ochiq turgan paytda ham RF qabul ishlaydi va bosilgan
+chaqiruvlar NVS navbatiga yoziladi. Portal 180 soniya ichida sozlanmasa
+(WiFi sozlamalari saqlangan bo'lsa — 60 soniya; portal sahifasi ochilgan
+bo'lsa vaqt uzayadi), u yopiladi, saqlangan sozlamalar bilan qayta ulanishga
+uriniladi va ulanmasa yana ochiladi. Qurilma bu jarayonda qayta
+yuklanmaydi.
 
 ## Zero-touch provisioning: qurilmani biriktirish (device claim)
 
@@ -170,13 +177,17 @@ pio device monitor
 ## Ishlash mantiqi (qisqacha)
 
 1. `setup()`: Serial'ni ishga tushiradi, BOOT tugmasi bosib turilganini
-   tekshiradi (WiFi factory reset), WiFiManager `autoConnect()` bilan
-   WiFi'ga ulanadi (saqlangan sozlamalar yoki captive-portal),
-   `RCSwitch::enableReceive(RF_RECEIVER_PIN)` chaqirib RF qabulni yoqadi.
-2. `loop()`:
+   tekshiradi (WiFi factory reset), NVS'dagi yuborilmagan chaqiruvlar
+   navbatini tiklaydi, `RCSwitch::enableReceive(RF_RECEIVER_PIN)` chaqirib
+   RF qabulni yoqadi va `networkTask`ni ishga tushiradi. WiFi'ni KUTMAYDI —
+   WiFi ulanishi, captive-portal (WiFiManager, bloklamaydigan rejim) va NTP
+   `networkTask` ichida.
+2. `loop()` faqat RF qabul + debounce; `networkTask`:
    - WiFi holatini tekshiradi, uzilib qolgan bo'lsa `WiFi.reconnect()`
-     bilan qayta ulanishga harakat qiladi (bloklamaydigan, 5 soniyalik
+     bilan qayta ulanishga harakat qiladi (bloklamaydigan, 15 soniyalik
      interval bilan; sozlamalar NVS'dan olinadi).
+   - Har yangi bosilishni serverga yuborishdan OLDIN NVS navbatiga yozadi
+     (yuborish paytida qayta yuklansa ham yo'qolmaydi).
    - **Heartbeat**: birinchi marta boot'dan keyin darhol, keyin har
      `HEARTBEAT_INTERVAL_MS`da (default 60 soniya)
      `POST /api/v1/devices/heartbeat` yuboriladi, body:
@@ -225,14 +236,19 @@ sababsiz jimlikka olib kelmasligi kerak:
 
 - **Task watchdog** (`esp_task_wdt`, 30 soniya): `loop()` shu vaqt ichida
   kamida bir marta to'liq aylanib qaytmasa (masalan, WiFi/HTTP stack
-  osilib qolsa), ESP32 avtomatik qayta yuklanadi. Captive-portal ochiq
-  paytida `autoConnect()` bir necha daqiqa bloklanadi — shu davrga loop
-  task watchdog'dan vaqtincha chiqariladi va ulanish tugagach qaytariladi.
-- **Portal cheksiz ochiq turmaydi**: captive-portal 180 soniya ichida
-  sozlanmasa, to'liq `ESP.restart()` qilinadi — NVS'da saqlangan eski
-  sozlamalar bo'lsa, keyingi bootda ular bilan yana urinadi.
-- **HTTP so'rovlarga timeout** (5 soniya connect + 5 soniya javob) —
-  server javob bermasa, `loop()` cheksiz osilib qolmaydi.
+  osilib qolsa), ESP32 avtomatik qayta yuklanadi. `networkTask` ham shu
+  watchdog ostida.
+- **Portal cheksiz ochiq turmaydi va hech narsani bloklamaydi**:
+  captive-portal vaqti tugasa yopiladi va saqlangan sozlamalar bilan qayta
+  urinadi; RF qabul shu paytda ham ishlaydi.
+- **HTTP so'rovlarga timeout** (5 soniya connect + 5 soniya TLS handshake +
+  5 soniya javob) — server javob bermasa, `networkTask` cheksiz osilib
+  qolmaydi. TLS handshake chegarasi alohida o'rnatiladi
+  (`setHandshakeTimeout`), aks holda standart 120 soniya watchdog'ni otardi.
+- **HTTPS uzoq vaqt ishlamasa o'z-o'zini qayta yuklash**: WiFi ulangan, lekin
+  HTTPS 10+ marta ketma-ket va 10 daqiqadan ortiq tarmoq/TLS darajasida
+  muvaffaqiyatsiz bo'lsa, qurilma qayta yuklanadi; kutish har safar ikki
+  baravar uzayadi (160 daqiqagacha), navbat NVS'da saqlanib qoladi.
 - **Offline navbat** — tarmoq uzilgan paytdagi chaqiruv yo'qolmaydi,
   tarmoq tiklanganda qayta yuboriladi (yuqoridagi bo'limga qarang).
 

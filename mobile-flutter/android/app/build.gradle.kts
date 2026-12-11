@@ -3,7 +3,6 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("kotlin-android")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
     id("com.google.gms.google-services")
@@ -11,7 +10,15 @@ plugins {
 
 android {
     namespace = "uz.boos.nursecall"
-    compileSdk = flutter.compileSdkVersion
+    // 37, not flutter.compileSdkVersion (36 on Flutter 3.50).
+    //
+    // flutter_local_notifications 23 pulls androidx.core 1.19, which refuses to
+    // be compiled against anything below 37 -- the build stops with
+    // "requires ... version 37 or later", naming three androidx artifacts.
+    // Raising compileSdk only says which APIs the code may call; targetSdk and
+    // minSdk below are untouched, so no phone gains or loses the app and no
+    // runtime behaviour changes.
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -21,10 +28,6 @@ android {
         isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
     }
 
     defaultConfig {
@@ -39,35 +42,50 @@ android {
     }
 
 
+    // The signing key is deliberately optional. It lives on one machine; heavy
+    // builds happen on another, and the Play upload key has no business being
+    // copied onto every box that can run Gradle. Without keystore.properties the
+    // release build still produces an unsigned artifact, which is then signed
+    // where the key actually is (see android/sign-release.sh).
+    val keystoreProps = rootProject.file("keystore.properties")
+    val hasKeystore = keystoreProps.exists()
+
     signingConfigs {
-        create("release") {
-            // The SAME key as the Expo build (mobile-app/android/keystores). Android
-            // treats a differently-signed APK with the same package as a different app
-            // and refuses to install it over the existing one -- which on a ward phone
-            // reads as "App not installed" with no explanation.
-            val props = Properties()
-            val file = rootProject.file("keystore.properties")
-            if (file.exists()) {
-                props.load(FileInputStream(file))
+        if (hasKeystore) {
+            create("release") {
+                // The SAME key as the Expo build (mobile-app/android/keystores). Android
+                // treats a differently-signed APK with the same package as a different app
+                // and refuses to install it over the existing one -- which on a ward phone
+                // reads as "App not installed" with no explanation.
+                val props = Properties()
+                props.load(FileInputStream(keystoreProps))
                 storeFile = rootProject.file(props.getProperty("storeFile"))
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")
                 keyPassword = props.getProperty("keyPassword")
+                // Some heavily-modified OEM builds and sideload installers refuse an APK
+                // with no v1 signature, with errors that name neither cause nor cure.
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
-            // Some heavily-modified OEM builds and sideload installers refuse an APK
-            // with no v1 signature, with errors that name neither cause nor cure.
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
         }
     }
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("release")
+            // Null on a machine without the key: Gradle then leaves the artifact
+            // unsigned rather than failing, or silently signing with the debug key
+            // -- a debug-signed release is the one outcome that must not happen,
+            // because Play rejects it and a phone refuses to update over it.
+            signingConfig = if (hasKeystore) signingConfigs.getByName("release") else null
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 

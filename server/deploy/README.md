@@ -173,21 +173,30 @@ its memory in `.uptime_state` so a long outage is announced once, not every five
 
 `server/deploy.sh` from the repository root. It refuses to run with uncommitted changes or
 a failing test suite, snapshots the live code *and* the database into
-`/root/nursecall_releases`, rsyncs, migrates, restarts, health-checks — and puts the old
-code back if any of that fails. `--dry-run` shows what would change; `--rollback` returns
+`/root/nursecall_releases`, rsyncs, installs `requirements.lock` into the server's venv,
+migrates, restarts, health-checks — and puts the old code back if any of that fails. The
+venv is not part of the snapshot, so installed packages are not rolled back with the code. `--dry-run` shows what would change; `--rollback` returns
 to the most recent snapshot.
 
 ## Rotating the JWT signing key
 
-The server verifies against `JWT_SECRET_OLD` as well as `JWT_SECRET`, and signs only with
-`JWT_SECRET`. So a key can be replaced without logging out a ward mid-shift:
+The server signs and verifies with `JWT_SECRET` **only**. `JWT_SECRET_OLD` is no longer
+read at all (`app/core/config.py`, `app/core/security.py:decode_token`): a key that is
+being replaced because it may have leaked must stop working the moment it is replaced,
+and an "old key still accepted" window is exactly the exposure the rotation is meant to
+end. A leftover `JWT_SECRET_OLD=` line in `.env` does nothing and can be deleted.
 
-1. `JWT_SECRET_OLD=<the current secret>` and `JWT_SECRET=<a new one>` in `.env`
-2. restart — every token in a nurse's pocket keeps working, every new one uses the new key
-3. after `JWT_EXPIRE_MINUTES` has passed (90 days), clear `JWT_SECRET_OLD` and restart
+So rotating is one step, and it signs everybody out:
 
-Step 3 is the one that actually ends the exposure; skipping it leaves the old key working
-forever, which is what the rotation was for.
+1. set `JWT_SECRET=<a new long random value>` in `.env`
+2. `systemctl restart nursecall-api`
+
+Every token issued under the old key is rejected from that restart: nurses sign in again
+on their phones, ward watches have to be paired again, open dashboards return to the
+login screen. Receivers are not affected — they authenticate with their own device keys
+(`DEVICE_KEY_SECRET`), which is deliberately a separate secret. Calls keep arriving and
+being recorded throughout; what is interrupted is who is signed in to see them, so do it
+at a shift change and tell the clinics first.
 
 ## scripts/restore_check.sh — proving the backups
 
@@ -270,6 +279,10 @@ proxy_set_header X-Forwarded-Proto $scheme;
 
 and, when the site sits behind Cloudflare, make nginx trust it for the real address
 (`real_ip_header CF-Connecting-IP;` plus `set_real_ip_from` for Cloudflare's ranges).
+
+The same `location` must forward the public host name (`proxy_set_header Host $host;`):
+the dashboard's Content-Security-Policy names this origin's own `wss://` endpoint from
+it. If nginx cannot be changed, set `PUBLIC_HOST=nurcecall.boos.uz` in `.env` instead.
 
 **Live events.** Since migration 0012 the API keeps one extra Postgres connection open
 (LISTEN for events from other processes) and sweeps unsent pushes every 10 seconds. It

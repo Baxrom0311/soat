@@ -30,9 +30,16 @@ def press(client, clinic):
 def test_password_change_revokes_tokens_and_push_registrations(client, make_clinic, login, db, path):
     c = make_clinic()
     headers = login(c["nurse"])
-    client.post(
-        "/api/v1/push-tokens", headers=headers, json={"expo_push_token": "review-token-" + uuid.uuid4().hex}
+    # Checked, and an FCM-shaped token: this POST used to go unasserted with a token
+    # the server rejected (422), so the test "passed" without ever registering
+    # anything -- and hid that no Flutter phone could register for push at all.
+    registered = client.post(
+        "/api/v1/push-tokens",
+        headers=headers,
+        json={"expo_push_token": f"{uuid.uuid4().hex[:22]}:APA91b{uuid.uuid4().hex}{uuid.uuid4().hex}"},
     )
+    assert registered.status_code == 200, registered.text
+    assert db.query(PushToken).filter_by(staff_id=c["nurse"].id).count() == 1
     if path == "own":
         result = client.post(
             "/api/v1/auth/change-password",
@@ -104,9 +111,7 @@ def test_send_fcm_survives_a_clinic_with_no_push_tokens(db, monkeypatch):
 
     monkeypatch.setattr(fcm_service_module, "is_configured", lambda: True)
 
-    push_service._send_fcm(
-        db, [], title="", body="", data={"type": "ack", "call_id": 1}, clinic_id=1, call_id=1
-    )
+    push_service._send_fcm([], title="", body="", data={"type": "ack", "call_id": 1}, clinic_id=1, call_id=1)
 
 
 def test_ack_cannot_bypass_floor_assignment(client, make_clinic, login, db):

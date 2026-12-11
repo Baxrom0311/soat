@@ -1,7 +1,15 @@
 from fastapi import APIRouter, Depends
 
 from app.core import latency
-from app.core.config import MOBILE_APP_MIN_VERSION, WATCH_APP_MIN_VERSION
+from app.core.config import (
+    MOBILE_APP_LATEST_VERSION,
+    MOBILE_APP_MIN_VERSION,
+    MOBILE_UPDATE_NOTE,
+    MOBILE_UPDATE_URL,
+    PLAY_LISTING_URL,
+    PLAY_MIGRATION_ON,
+    WATCH_APP_MIN_VERSION,
+)
 from app.core.deps import CurrentUser, require_superadmin
 
 router = APIRouter(prefix="/api/v1/meta", tags=["meta"])
@@ -10,10 +18,26 @@ router = APIRouter(prefix="/api/v1/meta", tags=["meta"])
 @router.get("/version")
 def version_info():
     """Public, unauthenticated: clients call this at startup to self-check whether
-    they're old enough to need blocking (see MOBILE_APP_MIN_VERSION/WATCH_APP_MIN_VERSION)."""
+    they're old enough to need blocking (see MOBILE_APP_MIN_VERSION/WATCH_APP_MIN_VERSION).
+
+    Never version-gated, and never will be: a client that has just been refused
+    for being too old has to be able to read this to find out what to do about it.
+
+    The first two keys are the original contract. The watch reads
+    `min_watch_version` with JSONObject.getInt and the Win7 client reads
+    `min_mobile_version` through a typed model, so both ignore everything else
+    here -- but neither tolerates one of those two going missing.
+    """
     return {
         "min_mobile_version": MOBILE_APP_MIN_VERSION,
         "min_watch_version": WATCH_APP_MIN_VERSION,
+        "latest_mobile_version": MOBILE_APP_LATEST_VERSION,
+        "mobile_update_note": MOBILE_UPDATE_NOTE,
+        "mobile_update_url": MOBILE_UPDATE_URL,
+        "play_listing_url": PLAY_LISTING_URL,
+        # Both conditions, not just the switch: advertising a migration with no
+        # listing to migrate to hands the nurse a button that goes nowhere.
+        "play_migration": bool(PLAY_MIGRATION_ON and PLAY_LISTING_URL),
     }
 
 

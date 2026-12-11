@@ -116,6 +116,11 @@ jobs:
       # `build` runs the design-token check and tsc before vite, so this covers both.
       - run: npm run build
         working-directory: web-dashboard
+      # The token generator's own tests (node:test, no dependencies). They existed
+      # but no workflow ran them: `--check` above only compares generated output, it
+      # does not exercise the contrast/validation rules the tests pin down.
+      - name: Design-token generator tests
+        run: node --test tools/generate-tokens.test.mjs
 
   mobile:
     name: Nurse app (flutter test)
@@ -171,5 +176,10 @@ jobs:
           path: ~/.platformio
           key: pio-${{ hashFiles('esp32-firmware/platformio.ini') }}
       - run: pip install platformio
+      # config.h holds the real setup-AP password and is not in the repository
+      # (esp32-firmware/.gitignore). The build uses the checked-in example, which
+      # also proves the example stays compilable.
+      - run: cp src/config.h.example src/config.h
+        working-directory: esp32-firmware
       - run: pio run
         working-directory: esp32-firmware

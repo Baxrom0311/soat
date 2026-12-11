@@ -7,6 +7,34 @@ import '../api/live_socket.dart';
 import '../api/models.dart';
 import 'shift_stats.dart';
 
+/// How long to wait before the next poll after [consecutiveFailures] refreshes
+/// in a row have failed.
+///
+/// The poll used to be a flat five seconds whenever the socket was down, with
+/// no regard for whether the server was answering at all. On a clinic network
+/// that blocks WebSockets outright -- which is exactly when the five-second
+/// fallback is in charge -- a phone left open on a desk sent roughly seven
+/// hundred requests an hour, forever, each one failing the same way. The watch
+/// has backed off in that situation for a while (see PollPolicy.nextDelayMs);
+/// this is the same ladder, 5 -> 10 -> 20 -> 30 seconds, so both devices behave
+/// alike.
+///
+/// Nothing is delayed by this that was not already late: the ladder only moves
+/// while the server is failing to answer, and the very first success puts it
+/// back to [CallsFeed.fallbackPollInterval]. A working-but-socketless phone
+/// still asks every five seconds.
+Duration pollBackoff(Duration base, int consecutiveFailures) {
+  if (consecutiveFailures <= 0) return base;
+  final shift = consecutiveFailures.clamp(0, 3);
+  final ms = CallsFeed.fallbackPollInterval.inMilliseconds << shift;
+  final capped = ms.clamp(0, CallsFeed.pollInterval.inMilliseconds);
+  // Never shorter than the interval already in force: a connected socket polls
+  // every thirty seconds, and a failing request is no reason to ask faster.
+  return capped <= base.inMilliseconds
+      ? base
+      : Duration(milliseconds: capped);
+}
+
 /// The ward's unanswered calls, kept fresh while the app is on screen.
 ///
 /// Three clocks and a socket, deliberately separate:
@@ -43,7 +71,22 @@ class CallsFeed extends ChangeNotifier {
   final void Function(Set<int>)? onSnapshot;
   int _generation = 0;
   int _refreshSequence = 0;
+
+  /// The sequence of the newest refresh that came back with a list. A failure
+  /// is believed unless a refresh started after it has already succeeded.
+  int _lastSuccessSequence = 0;
+
+  /// Requests for the call list that have not come back yet. The poll skips a
+  /// turn while one is out: at five seconds a turn against a ten-second
+  /// timeout, each new poll used to supersede the one before it, so on a slow
+  /// network no answer was ever accepted and the board froze looking healthy.
+  int _inFlight = 0;
+
+  /// Bumped by [reset] only. An acknowledgement that outlives a stop/start of
+  /// the feed still belongs to this nurse; one that outlives a reset does not.
+  int _session = 0;
   bool _stopped = false;
+  bool _disposed = false;
   bool _started = false;
   final Set<int> _pendingAcks = {};
 
@@ -71,6 +114,24 @@ class CallsFeed extends ChangeNotifier {
   static const Duration fallbackPollInterval = Duration(seconds: 5);
 
   Timer? _poll;
+
+  /// The interval the poll would use if the server were answering: thirty
+  /// seconds with a live socket, five without one.
+  Duration _pollBase = fallbackPollInterval;
+
+  /// The interval actually in force, so the timer is only torn down and rebuilt
+  /// when the number changes rather than on every refresh.
+  Duration? _pollEvery;
+
+  /// The interval the poll is running at right now, or null while it is not
+  /// running. Exposed so the backoff can be asserted on from a test without
+  /// waiting out real seconds.
+  @visibleForTesting
+  Duration? get pollEvery => _pollEvery;
+
+  /// Refreshes that have failed in a row. Reset by the first success.
+  int _consecutiveFailures = 0;
+
   Timer? _tick;
   Timer? _stats2;
   LiveSocket? _socket;
@@ -168,7 +229,9 @@ class CallsFeed extends ChangeNotifier {
     }
 
     _isDemo = false;
-    _startPolling(fallbackPollInterval);
+    _consecutiveFailures = 0;
+    _pollBase = fallbackPollInterval;
+    _applyPollInterval();
     if (token != null) _connectSocket(token);
     refresh();
     _refreshNotice();
@@ -183,9 +246,35 @@ class CallsFeed extends ChangeNotifier {
     );
   }
 
+  /// The app has come back to the front. A feed that is still running is only
+  /// asked for the list again -- its socket reconnects by itself if it dropped
+  /// -- and one that was stopped is started. "Resumed" also follows a
+  /// pulled-down notification shade, a system dialog and, on the desk build,
+  /// every click back into the window; restarting each time tore the socket
+  /// down for nothing and stopped the feed under any request that was out.
+  void resume({String? token}) {
+    if (isRunning) {
+      refresh();
+    } else {
+      start(token: token);
+    }
+  }
+
   void _startPolling(Duration every) {
     _poll?.cancel();
-    _poll = Timer.periodic(every, (_) => refresh());
+    _pollEvery = every;
+    _poll = Timer.periodic(every, (_) {
+      if (_inFlight == 0) refresh();
+    });
+  }
+
+  /// Puts the poll on the interval the current base and failure count ask for.
+  /// A no-op when that is already the interval running, so a steady stream of
+  /// failures does not cancel and recreate the timer every few seconds.
+  void _applyPollInterval() {
+    final every = pollBackoff(_pollBase, _consecutiveFailures);
+    if (_pollEvery == every && _poll != null) return;
+    _startPolling(every);
   }
 
   void _connectSocket(String token) {
@@ -197,7 +286,8 @@ class CallsFeed extends ChangeNotifier {
     void state(bool connected) {
       if (_stopped || generation != _generation) return;
       _live = connected;
-      _startPolling(connected ? pollInterval : fallbackPollInterval);
+      _pollBase = connected ? pollInterval : fallbackPollInterval;
+      _applyPollInterval();
       if (connected) refresh();
       notifyListeners();
     }
@@ -205,6 +295,9 @@ class CallsFeed extends ChangeNotifier {
     _socket =
         socketFactory?.call(event, state) ??
         LiveSocket(onEvent: event, onStateChanged: state);
+    // A reconnect months into a desk PC's uptime must use the renewed token,
+    // not the one this socket was first opened with.
+    _socket!.tokenProvider = () => _api.accessToken;
     _socket!.connect(token);
   }
 
@@ -218,6 +311,7 @@ class CallsFeed extends ChangeNotifier {
     _tick?.cancel();
     _stats2?.cancel();
     _poll = null;
+    _pollEvery = null;
     _tick = null;
     _stats2 = null;
     _socket = null;
@@ -227,6 +321,7 @@ class CallsFeed extends ChangeNotifier {
   /// Never carry a previous nurse's cached clinic or calls into another session.
   void reset() {
     stop();
+    ++_session;
     _calls = const [];
     _pendingAcks.clear();
     _clinicName = null;
@@ -238,13 +333,19 @@ class CallsFeed extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    if (_stopped) return;
+    // The demo has no server behind it: asking one answers 401, which reads
+    // as "signed out" and used to throw the visitor out of the demo.
+    if (_stopped || _isDemo) return;
     final generation = _generation;
     final sequence = ++_refreshSequence;
-    bool current() =>
-        !_stopped && generation == _generation && sequence == _refreshSequence;
+    bool sameRun() => !_stopped && generation == _generation;
+    bool current() => sameRun() && sequence == _refreshSequence;
+    ++_inFlight;
     try {
       final list = await _api.activeCalls();
+      if (sameRun() && sequence > _lastSuccessSequence) {
+        _lastSuccessSequence = sequence;
+      }
       if (!current()) return;
       // Oldest first, always. The nurse should not have to scan for the person
       // who has been waiting longest — and an arrival-ordered list buries them
@@ -258,23 +359,42 @@ class CallsFeed extends ChangeNotifier {
       _calls = list.where((c) => !_pendingAcks.contains(c.callId)).toList();
       _reachable = true;
       _loading = false;
+      // The server answered, so whatever the ladder had climbed to is over
+      // with: back to asking as often as this phone is meant to.
+      if (_consecutiveFailures != 0) {
+        _consecutiveFailures = 0;
+        _applyPollInterval();
+      }
       notifyListeners();
     } on ApiException catch (e) {
-      if (!current()) return;
+      if (!sameRun()) return;
       if (e.isUnauthorized) {
         stop();
         onUnauthorized();
         return;
       }
-      _reachable = false;
-      _loading = false;
-      notifyListeners();
+      _failed(sequence);
     } catch (_) {
-      if (!current()) return;
-      _reachable = false;
-      _loading = false;
-      notifyListeners();
+      if (!sameRun()) return;
+      _failed(sequence);
+    } finally {
+      --_inFlight;
     }
+  }
+
+  /// A failure counts whether or not a later refresh has been started since:
+  /// "superseded" used to swallow every timeout on a dead network, and the
+  /// banner that says the list may be stale never appeared. Only a newer
+  /// refresh that has already *succeeded* outranks it.
+  void _failed(int sequence) {
+    if (sequence < _lastSuccessSequence) return;
+    _reachable = false;
+    _loading = false;
+    if (_consecutiveFailures < 3) {
+      ++_consecutiveFailures;
+      _applyPollInterval();
+    }
+    notifyListeners();
   }
 
   Future<void> _refreshClinic() async {
@@ -331,19 +451,32 @@ class CallsFeed extends ChangeNotifier {
     }
 
     final generation = _generation;
+    final session = _session;
     ++_refreshSequence;
     final removed = _calls.where((c) => c.callId == callId).toList();
     _calls = _calls.where((c) => c.callId != callId).toList();
     notifyListeners();
     try {
       await _api.acknowledge(callId);
-      if (_stopped || generation != _generation) return;
-      ++_refreshSequence;
+      // Another nurse's feed entirely: nothing of this one is left to tidy.
+      if (session != _session) return;
       _pendingAcks.remove(callId);
       onAcknowledged?.call(callId);
+      // Whatever happened to the feed meanwhile: a list read taken before the
+      // answer landed still names this call, and with the id no longer
+      // pending it would put the card straight back.
+      ++_refreshSequence;
+      if (_stopped) return;
       _refreshStats();
+      // Restarted while the answer was out: the read just discarded was the
+      // restart's own, so ask again rather than wait for the next poll.
+      if (generation != _generation) refresh();
     } catch (e) {
-      if (_stopped || generation != _generation) return;
+      if (session != _session) return;
+      // Always, whatever happened to the feed in the meantime. The nurse who
+      // taps and pockets the phone stops the feed while this request is still
+      // out; leaving the id here hid a call that was never answered from
+      // every later refresh, with no error and no way to answer it.
       _pendingAcks.remove(callId);
       if (e is ApiException && e.isUnauthorized) {
         stop();
@@ -352,10 +485,13 @@ class CallsFeed extends ChangeNotifier {
       }
       // Restore only this call, preserving unrelated arrivals.
       if (!_calls.any((c) => c.callId == callId)) {
-        _calls = [..._calls, ...removed];
+        _calls = [..._calls, ...removed]
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
       }
-      notifyListeners();
-      await refresh();
+      if (!_disposed) notifyListeners();
+      // Confirm the restored card against the server, on a feed restarted in
+      // the meantime too. A stopped one re-reads the list when it next starts.
+      if (!_stopped) await refresh();
       rethrow;
     }
   }
@@ -363,6 +499,7 @@ class CallsFeed extends ChangeNotifier {
   @override
   void dispose() {
     stop();
+    _disposed = true;
     super.dispose();
   }
 }

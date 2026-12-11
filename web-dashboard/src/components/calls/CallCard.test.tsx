@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { CallCard } from './CallCard';
 import { THRESHOLDS_SEC } from '../../lib/generated-tokens';
 
@@ -61,5 +61,15 @@ describe('CallCard', () => {
     expect((btn as HTMLButtonElement).disabled).toBe(true);
     expect(btn.textContent).toMatch(/Yuborilmoqda/);
     resolve();
+  });
+
+  it('says so when acknowledging fails, instead of quietly resetting the button', async () => {
+    const onAck = vi.fn(() => Promise.reject(new Error('network')));
+    render(<CallCard roomNumber="214" floor={2} createdAt={ago(5)} now={NOW} onAck={onAck} />);
+    await act(async () => {
+      screen.getByRole('button', { name: /Tasdiqlash/ }).click();
+    });
+    expect(screen.getByRole('alert').textContent).toMatch(/Tasdiqlab bo/);
+    expect((screen.getByRole('button') as HTMLButtonElement).disabled).toBe(false);
   });
 });

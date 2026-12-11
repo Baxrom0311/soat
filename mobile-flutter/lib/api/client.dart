@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 
+import '../update/app_identity.dart';
 import 'models.dart';
 
 /// Fixed at build time rather than configurable in the app. The app is
@@ -35,24 +36,153 @@ class ApiClient {
   /// Called by the session store on login, restore and logout (with null).
   void setToken(String? token) => _token = token;
 
+  AppIdentity _identity = AppIdentity.unknown;
+
+  /// Set once at startup, after the native side has been asked who we are.
+  /// Until then every request goes out as the desk identity, which the server
+  /// never gates -- the safe way round for the handful of calls that may
+  /// happen first.
+  void setIdentity(AppIdentity identity) => _identity = identity;
+
+  /// Called when the server answers 426: this build is older than the minimum
+  /// it will serve. Set by the update service; the exception is still thrown
+  /// to the caller either way.
+  void Function()? onUpgradeRequired;
+
   Uri _uri(String path) => Uri.parse('$baseUrl$path');
 
   Map<String, String> _headers({bool auth = true, bool json = false}) => {
     if (json) 'Content-Type': 'application/json',
     'Accept': 'application/json',
     if (auth && _token != null) 'Authorization': 'Bearer $_token',
+    // Who is asking, so the server can refuse a phone build it no longer
+    // serves. The desk builds send no version, and the server only gates a
+    // client that names itself the phone AND states a version it can read --
+    // see enforce_min_app_version in app/core/deps.py.
+    'X-Client': _identity.client,
+    if (_identity.versionCode != null)
+      'X-App-Version': '${_identity.versionCode}',
   };
 
   /// Maps the backend's `{"detail": "..."}` error shape onto [ApiException].
   /// Anything that is not 2xx throws, so no caller can accidentally treat an
   /// error body as data.
   dynamic _decode(http.Response r) {
-    final body = r.body.isEmpty ? null : jsonDecode(utf8.decode(r.bodyBytes));
-    if (r.statusCode >= 200 && r.statusCode < 300) return body;
-    final detail = body is Map && body['detail'] is String
-        ? body['detail'] as String
-        : 'Server xatosi (${r.statusCode})';
-    throw ApiException(r.statusCode, detail);
+    final ok = r.statusCode >= 200 && r.statusCode < 300;
+    dynamic body;
+    try {
+      body = r.body.isEmpty ? null : jsonDecode(utf8.decode(r.bodyBytes));
+    } on FormatException {
+      // A proxy's HTML error page. Still an error with a status, so a caller
+      // can tell 502 from 401; a success that is not JSON stays a failure.
+      if (ok) rethrow;
+    }
+    if (ok) return body;
+    // 426 is the server saying this build is too old for anything but the
+    // alerting path. Announced here because it is the single place every
+    // response passes through, and still thrown, so no caller treats the
+    // error body as data.
+    if (r.statusCode == 426) onUpgradeRequired?.call();
+    throw ApiException(r.statusCode, errorDetail(body, r.statusCode));
+  }
+
+  /// Every English sentence the server can put in `detail` on a route this app
+  /// calls, in Uzbek.
+  ///
+  /// The server speaks English to its own API clients and the app used to show
+  /// whatever came back, so a nurse adding a room saw the snackbar "This room
+  /// number already exists in this clinic" and an admin adding a colleague saw
+  /// "Email already registered" — English, in an app that has no other English
+  /// in it. Translating at the one place every error passes through fixes all
+  /// of them at once; a `detail` that is not in this table is passed through
+  /// unchanged, because some routes already answer in Uzbek.
+  static const Map<String, String> _detailUz = {
+    'Invalid email or password': 'Email yoki parol noto‘g‘ri',
+    'update_required': 'Ilovaning yangi versiyasi kerak',
+    'Current password is incorrect': 'Joriy parol noto‘g‘ri',
+    'Invalid or expired token': 'Sessiya tugadi — qaytadan kiring',
+    'Missing bearer token': 'Sessiya tugadi — qaytadan kiring',
+    'Account no longer exists': 'Bu hisob o‘chirilgan',
+    'Admin role required': 'Bu amal faqat administrator uchun',
+    'Clinic account required': 'Bu amal faqat klinika hisobi uchun',
+    'Clinic not found': 'Klinika topilmadi',
+    'Call not found': 'Chaqiruv topilmadi',
+    'Call already acknowledged': 'Chaqiruvni boshqa hamshira qabul qildi',
+    'Call is outside your assigned floors':
+        'Bu chaqiruv sizga biriktirilmagan qavatdan',
+    'This room number already exists in this clinic':
+        'Bunday xona bu klinikada allaqachon bor',
+    'Room not found': 'Xona topilmadi',
+    'Email already registered': 'Bu email allaqachon ro‘yxatdan o‘tgan',
+    'Staff not found': 'Xodim topilmadi',
+    'Cannot delete your own account': 'O‘z hisobingizni o‘chira olmaysiz',
+    'Clinic must keep at least one admin':
+        'Klinikada kamida bitta administrator qolishi kerak',
+    'Button not found': 'Tugma topilmadi',
+    'Signal not found': 'Signal topilmadi',
+    'Unknown code': 'Noma’lum tugma kodi',
+    'ev1527_code already bound in this clinic':
+        'Bu tugma bu klinikada allaqachon biriktirilgan',
+    'Chip already bound to a device':
+        'Bu tugma allaqachon qurilmaga biriktirilgan',
+    'Device not found': 'Qabul qilgich topilmadi',
+    'Device already claimed':
+        'Bu qabul qilgich allaqachon boshqa klinikaga biriktirilgan',
+    'device_id already registered': 'Bu qabul qilgich allaqachon ro‘yxatda',
+    'Discovered device not found': 'Qabul qilgich topilmadi',
+    'Invalid device key': 'Qabul qilgich kaliti noto‘g‘ri',
+  };
+
+  /// The server's `detail`, which is a sentence on most routes and, on a
+  /// validation failure, FastAPI's list of `{loc, msg, type}` entries. Both
+  /// are read; neither shape may turn into a cast error in a catch block.
+  static String errorDetail(dynamic body, int status) {
+    final fallback = 'Server xatosi ($status)';
+    if (body is! Map) return fallback;
+    final detail = body['detail'];
+    if (detail is String && detail.isNotEmpty) {
+      final known = _detailUz[detail];
+      if (known != null) return known;
+      // A 422 is never a sentence written for a user. This server folds
+      // pydantic's error list into "field: message" text, so the fields are
+      // read out of the string; an older server sends the list itself.
+      if (status == 422) return _validationUz(_fieldsInText(detail));
+      return detail;
+    }
+    if (detail is List) {
+      final fields = <String>{
+        for (final e in detail)
+          if (e is Map && e['loc'] is List)
+            for (final part in e['loc'] as List)
+              if (part is String) part,
+      };
+      if (fields.isNotEmpty) return _validationUz(fields);
+    }
+    return fallback;
+  }
+
+  /// The field names in `"room_number: String should have at most 16
+  /// characters; floor: Input should be a valid integer"`.
+  static Set<String> _fieldsInText(String detail) => {
+    for (final part in detail.split('; '))
+      if (part.contains(': ')) part.split(': ').first.trim(),
+  };
+
+  /// What a validation failure says to a nurse. Pydantic's own `msg` is a
+  /// developer's sentence in English — "email: value is not a valid email
+  /// address: An email address must have an @-sign." was being printed under
+  /// the login form — so the field is named instead of the message quoted.
+  static String _validationUz(Set<String> fields) {
+    if (fields.contains('email')) return 'Email manzili noto‘g‘ri';
+    if (fields.contains('password') ||
+        fields.contains('new_password') ||
+        fields.contains('current_password')) {
+      return 'Parol talabga mos emas';
+    }
+    if (fields.contains('room_number')) return 'Xona raqami noto‘g‘ri';
+    if (fields.contains('floor')) return 'Qavat noto‘g‘ri';
+    if (fields.contains('name')) return 'Ism noto‘g‘ri';
+    return 'Kiritilgan ma’lumot noto‘g‘ri';
   }
 
   Future<Session> login(String email, String password) async {
