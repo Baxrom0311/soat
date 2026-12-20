@@ -412,13 +412,13 @@ export function AdminDevicesTab() {
     try {
       const data = await api.getAdminClinics();
       setClinics(data);
-      if (data.length > 0 && !formClinic) {
-        setFormClinic(String(data[0].id));
+      if (data.length > 0) {
+        setFormClinic((prev) => prev || String(data[0].id));
       }
     } catch {
       // non-fatal: device creation form will disable clinic selection
     }
-  }, [formClinic]);
+  }, []);
 
   const loadDevices = useCallback(async (cId?: string) => {
     setLoadError('');
@@ -432,8 +432,11 @@ export function AdminDevicesTab() {
 
   useEffect(() => {
     loadClinics();
+  }, [loadClinics]);
+
+  useEffect(() => {
     loadDevices(filterClinic);
-  }, [filterClinic, loadClinics, loadDevices]);
+  }, [filterClinic, loadDevices]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();

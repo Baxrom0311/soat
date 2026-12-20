@@ -26,10 +26,12 @@ object AppPrefs {
      * olmaydi.
      */
     fun setToken(context: Context, token: String?) {
+        val nurseName = WatchToken.nameOf(token)
         prefs(context).edit()
             .putString(KEY_TOKEN, token)
-            .putString(KEY_NURSE_NAME, WatchToken.nameOf(token))
+            .putString(KEY_NURSE_NAME, nurseName)
             .apply()
+        CallState.nurseName.value = nurseName
         // Token qaysi yo'l bilan kelgan bo'lmasin (soatda kirish, telefon, adb),
         // poll sikli 60 soniyalik UNAUTHORIZED kutishidan darhol uyg'onadi.
         CallState.wakePoll()

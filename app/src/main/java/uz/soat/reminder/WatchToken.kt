@@ -31,18 +31,58 @@ object WatchToken {
 
     private fun claim(token: String?, key: String): String? {
         val payload = payloadOf(token) ?: return null
-        // Qo'lda o'qiladi, JSON kutubxonasiz: soatda bu yagona ishlatiladigan
-        // joy, va tokenning ichidagi qiymatlar oddiy satrlar.
         val needle = "\"$key\""
-        val at = payload.indexOf(needle)
-        if (at < 0) return null
-        val colon = payload.indexOf(':', at + needle.length)
-        if (colon < 0) return null
-        val open = payload.indexOf('"', colon + 1)
-        if (open < 0) return null
-        val close = payload.indexOf('"', open + 1)
-        if (close < 0) return null
-        return payload.substring(open + 1, close).ifEmpty { null }
+        var searchFrom = 0
+        while (searchFrom < payload.length) {
+            val at = payload.indexOf(needle, searchFrom)
+            if (at < 0) return null
+            // Ensure needle is a JSON key (not the tail of e.g. "clinic_name" or inside a value).
+            var colon = at + needle.length
+            while (colon < payload.length && payload[colon].isWhitespace()) colon++
+            if (colon >= payload.length || payload[colon] != ':') {
+                searchFrom = at + needle.length
+                continue
+            }
+            var open = colon + 1
+            while (open < payload.length && payload[open].isWhitespace()) open++
+            if (open >= payload.length || payload[open] != '"') {
+                // Value is null/number/object, not a string.
+                return null
+            }
+            return readJsonString(payload, open + 1)?.ifEmpty { null }
+        }
+        return null
+    }
+
+    private fun readJsonString(json: String, start: Int): String? {
+        val sb = StringBuilder()
+        var i = start
+        while (i < json.length) {
+            val c = json[i]
+            if (c == '"') return sb.toString()
+            if (c == '\\') {
+                if (i + 1 >= json.length) return null
+                when (val esc = json[i + 1]) {
+                    '"', '\\', '/' -> { sb.append(esc); i += 2 }
+                    'b' -> { sb.append('\b'); i += 2 }
+                    'f' -> { sb.append('\u000C'); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'u' -> {
+                        if (i + 6 > json.length) return null
+                        val code = json.substring(i + 2, i + 6).toIntOrNull(16) ?: return null
+                        sb.append(code.toChar())
+                        i += 6
+                    }
+                    else -> { sb.append(esc); i += 2 }
+                }
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return null
     }
 
     private fun payloadOf(token: String?): String? {

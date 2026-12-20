@@ -74,6 +74,9 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
   const [audioBlocked, setAudioBlocked] = useState<boolean>(() => isAudioBlocked());
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimer = useRef<number | null>(null);
+  const needsWsReconnectRef = useRef(false);
+  const reconnectWsRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
   // Poll snapshots race WS deltas: a fetch started before a WS event must not
   // overwrite the fresher state that event produced. Any WS mutation bumps this.
   const lastWsEventAt = useRef(0);
@@ -110,12 +113,21 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
     try {
       data = await api.getActiveCalls();
     } catch (err) {
+      if (!mountedRef.current) throw err;
       pollFailures.current += 1;
-      if (pollFailures.current >= POLL_FAILURES_BEFORE_STALE) setPollStale(true);
+      if (pollFailures.current >= POLL_FAILURES_BEFORE_STALE) {
+        setPollStale(true);
+        needsWsReconnectRef.current = true;
+      }
       throw err;
     }
+    if (!mountedRef.current) return;
     pollFailures.current = 0;
     setPollStale(false);
+    if (needsWsReconnectRef.current) {
+      needsWsReconnectRef.current = false;
+      reconnectWsRef.current?.();
+    }
     if (lastWsEventAt.current > startedAt) return; // stale snapshot — WS already moved on
     const prev = callsRef.current;
     const next = new Map(data.map((c) => [c.call_id, c]));
@@ -130,6 +142,7 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
   const refreshHistory = useCallback(async () => {
     if (blockedRef.current) return; // management route: a 402 is certain, don't ask
     const data = await api.getCallHistory(50);
+    if (!mountedRef.current) return;
     setHistory(data);
   }, []);
 
@@ -143,6 +156,7 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
     if (blockedRef.current) return; // management route: a 402 is certain, don't ask
     const startedAt = Date.now();
     const data = await api.getUnassignedSignals();
+    if (!mountedRef.current) return;
     if (lastWsEventAt.current > startedAt) return;
     setUnassignedSignals(data.map((s) => ({ ...s, ev1527_code: String(s.ev1527_code) })));
   }, []);
@@ -173,6 +187,13 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
     commitCalls(next);
     refreshHistory().catch(() => {});
   }, [refreshHistory, commitCalls]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!token) return;
@@ -213,6 +234,7 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
       };
       ws.onclose = (evt) => {
         window.clearTimeout(stable);
+        if (wsRef.current === ws) wsRef.current = null;
         setConnStatus('disconnected');
         if (cancelled) return;
         if (evt.code === WS_CLOSE_UNAUTHORIZED) {
@@ -289,6 +311,26 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
         }
       };
     }
+    reconnectWsRef.current = () => {
+      if (cancelled) return;
+      if (reconnectTimer.current) {
+        window.clearTimeout(reconnectTimer.current);
+        reconnectTimer.current = null;
+      }
+      const prev = wsRef.current;
+      if (prev) {
+        // Detach handlers so closing a half-open socket doesn't schedule a stale backoff
+        // alongside the immediate reconnect below.
+        prev.onopen = null;
+        prev.onclose = null;
+        prev.onerror = null;
+        prev.onmessage = null;
+        prev.close();
+        wsRef.current = null;
+      }
+      attempt = 0;
+      connectWs();
+    };
     connectWs();
 
     // Background tabs get their timers throttled to once a minute or worse, so a tab
@@ -300,6 +342,7 @@ export function useCallsFeed(token: string | null, blocked = false, role = '', f
 
     return () => {
       cancelled = true;
+      reconnectWsRef.current = null;
       document.removeEventListener('visibilitychange', onVisible);
       if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
       wsRef.current?.close();

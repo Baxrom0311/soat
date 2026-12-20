@@ -36,7 +36,8 @@ function staticVars(t) {
     if (typeof v === 'object') {
       for (const [dim, n] of Object.entries(v)) out.push(`  --rail-${KEBAB(k)}-${dim}: ${n}px;`);
     } else {
-      out.push(`  --rail-${KEBAB(k)}: ${v};`);
+      // emptyStroke is a border width (px); slots is a unitless count.
+      out.push(`  --rail-${KEBAB(k)}: ${k === 'emptyStroke' ? v + 'px' : v};`);
     }
   }
   for (const [scope, styles] of Object.entries(t.type)) {

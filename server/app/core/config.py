@@ -191,9 +191,7 @@ WATCH_APP_MIN_VERSION = int(os.getenv("WATCH_APP_MIN_VERSION", "1"))
 # The newest build that exists, as opposed to the oldest one still allowed. The
 # minimum blocks; this one only offers. Defaults to the minimum so that a server
 # which has never been told about a release never nags anybody about one.
-MOBILE_APP_LATEST_VERSION = int(
-    os.getenv("MOBILE_APP_LATEST_VERSION", str(MOBILE_APP_MIN_VERSION))
-)
+MOBILE_APP_LATEST_VERSION = int(os.getenv("MOBILE_APP_LATEST_VERSION", str(MOBILE_APP_MIN_VERSION)))
 # One line shown under the update prompt: what this release fixes, in Uzbek.
 MOBILE_UPDATE_NOTE = os.getenv("MOBILE_UPDATE_NOTE", "")
 MOBILE_UPDATE_URL = os.getenv("MOBILE_UPDATE_URL", "https://nurcecall.boos.uz/download/app")
@@ -208,7 +206,7 @@ PLAY_MIGRATION_ON = os.getenv("PLAY_MIGRATION_ON", "").strip().lower() in {"1", 
 
 
 def parse_int_set(raw: str) -> frozenset[int]:
-    """"3, , x,7" -> {3, 7}. Rubbish is dropped, never raised.
+    """ "3, , x,7" -> {3, 7}. Rubbish is dropped, never raised.
 
     This parses a value typed by hand into a .env file. Raising here would take
     the whole API down at import time over a stray comma, which is a far worse

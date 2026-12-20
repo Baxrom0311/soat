@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -95,6 +96,7 @@ object CallChannel {
 class CallAlarmService : Service() {
     private var player: MediaPlayer? = null
     private var vibrating = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -106,7 +108,8 @@ class CallAlarmService : Service() {
                 // Forget mutes for calls that are no longer waiting.
                 muted.retainAll(ids)
                 val ringing = ids - muted
-                if (ringing.isEmpty()) {
+                if (cancelledBeforeStart || ringing.isEmpty()) {
+                    cancelledBeforeStart = false
                     // Must still enter the foreground once: startForegroundService()
                     // was called, and Android kills an app that never does.
                     startInForeground(0)
@@ -118,10 +121,23 @@ class CallAlarmService : Service() {
                 }
             }
             ACTION_MUTE -> {
+                startPendingAt = 0L
+                cancelledBeforeStart = false
                 muted.addAll(current)
+                cancelInsistentCallNotifications(applicationContext)
                 stopRinging()
             }
-            else -> stopRinging()
+            ACTION_STOP -> {
+                startPendingAt = 0L
+                cancelledBeforeStart = false
+                cancelInsistentCallNotifications(applicationContext)
+                stopRinging()
+            }
+            else -> {
+                startPendingAt = 0L
+                cancelledBeforeStart = false
+                stopRinging()
+            }
         }
         return START_NOT_STICKY
     }
@@ -181,9 +197,14 @@ class CallAlarmService : Service() {
         Notification.Action.Builder(0, "Ovozni o‘chirish", intent).build()
 
     private fun startRinging() {
+        // CallAlarmService is now the single active alarm; clear any background
+        // FLAG_INSISTENT call notification so two chimes never overlap and muting
+        // this service actually silences the phone.
+        cancelInsistentCallNotifications(applicationContext)
         if (player == null) {
             val uri = CallChannel.sound(this)
             if (uri != null) {
+                releaseWakeLock()
                 player = try {
                     MediaPlayer().apply {
                         setDataSource(applicationContext, uri)
@@ -197,22 +218,49 @@ class CallAlarmService : Service() {
                     Log.w(TAG, "Tanlangan ovoz ijro etilmadi, standart ovozga o‘tildi", e)
                     fallbackPlayer()
                 }
+            } else {
+                // Vibration-only mode ("None" channel sound): no MediaPlayer holds a
+                // wake lock, so keep the CPU awake for the vibration pattern.
+                acquireWakeLock()
             }
         }
         if (!vibrating) {
             vibrator()?.let {
                 val pattern = longArrayOf(0, 1000, 600, 1000, 600)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    it.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    it.vibrate(
+                        VibrationEffect.createWaveform(pattern, 0),
+                        VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_ALARM).build(),
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    @Suppress("DEPRECATION")
+                    it.vibrate(VibrationEffect.createWaveform(pattern, 0), CallChannel.audioAttributes())
                 } else {
                     @Suppress("DEPRECATION")
-                    it.vibrate(pattern, 0)
+                    it.vibrate(pattern, 0, CallChannel.audioAttributes())
                 }
                 vibrating = true
             }
         }
         isRinging = true
         onRingingChanged?.invoke()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:vibrate").apply {
+            setReferenceCounted(false)
+            acquire(10 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
     }
 
     /** A sound picked in settings can be deleted later; the chime always exists. */
@@ -241,6 +289,7 @@ class CallAlarmService : Service() {
         player = null
         if (vibrating) vibrator()?.cancel()
         vibrating = false
+        releaseWakeLock()
         isRinging = false
         current = emptySet()
         onRingingChanged?.invoke()
@@ -265,6 +314,7 @@ class CallAlarmService : Service() {
         player?.release()
         player = null
         if (vibrating) vibrator()?.cancel()
+        releaseWakeLock()
         isRinging = false
         onRingingChanged?.invoke()
         super.onDestroy()
@@ -303,6 +353,24 @@ class CallAlarmService : Service() {
         @Volatile
         private var startPendingAt = 0L
 
+        @Volatile
+        private var cancelledBeforeStart = false
+
+        private fun cancelInsistentCallNotifications(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            try {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                for (n in manager.activeNotifications) {
+                    if (n.notification.channelId == CallChannel.ID &&
+                        (n.notification.flags and Notification.FLAG_INSISTENT) != 0
+                    ) {
+                        if (n.tag != null) manager.cancel(n.tag, n.id) else manager.cancel(n.id)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
         /**
          * Bounded on purpose. If Android accepts a start and the service is then
          * never delivered it, "pending" must not stay true for the life of the
@@ -326,10 +394,16 @@ class CallAlarmService : Service() {
 
         /** Returns false when Android refuses (e.g. starting from the background). */
         fun start(context: Context, callIds: List<Long>): Boolean {
+            val ids = callIds.toSet()
+            muted.retainAll(ids)
+            if (!isRinging && (ids - muted).isEmpty()) {
+                return false
+            }
             val intent = Intent(context, CallAlarmService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_CALL_IDS, callIds.toLongArray())
             return try {
+                cancelledBeforeStart = false
                 if (isRinging) {
                     // Already in the foreground: a plain start just updates it, and is
                     // allowed even while the app itself is in the background.
@@ -350,10 +424,14 @@ class CallAlarmService : Service() {
         }
 
         fun stop(context: Context) {
+            cancelInsistentCallNotifications(context)
             if (!isRinging && !startPending) return
+            cancelledBeforeStart = true
             try {
                 context.startService(Intent(context, CallAlarmService::class.java).setAction(ACTION_STOP))
             } catch (e: Exception) {
+                // If startPending is true while backgrounded, Android forbids startService();
+                // cancelledBeforeStart ensures onStartCommand(ACTION_START) stops immediately.
                 Log.w(TAG, "Signal xizmati to‘xtatilmadi", e)
             }
         }

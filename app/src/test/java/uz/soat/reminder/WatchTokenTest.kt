@@ -115,4 +115,10 @@ class WatchTokenTest {
         val token = jwt("""{"clinic_name":"Profmedmax","name":"Asila"}""")
         assertEquals("Asila", WatchToken.nameOf(token))
     }
+
+    @Test
+    fun `unicode escape va qo'shtirnoqli ism to'g'ri ochiladi`() {
+        val token = jwt("""{"name":"Zulayxo G\u2018aniyeva \"Bosh\""}""")
+        assertEquals("Zulayxo G\u2018aniyeva \"Bosh\"", WatchToken.nameOf(token))
+    }
 }

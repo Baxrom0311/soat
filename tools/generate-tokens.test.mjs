@@ -71,3 +71,9 @@ test('borderField clears 3:1 against surface in both themes', () => {
     assert.ok(r >= 3.0, `${theme}: ${r}`);
   }
 });
+
+test('rail emptyStroke emits px unit while rail slots stays unitless', () => {
+  const css = emitCss(tokens);
+  assert.match(css, /--rail-empty-stroke:\s*1\.5px;/);
+  assert.match(css, /--rail-slots:\s*3;/);
+});

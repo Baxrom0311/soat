@@ -841,9 +841,9 @@ def test_an_empty_or_oversized_room_number_is_refused(client, make_clinic, login
 def test_renaming_a_room_trims_it_too_and_an_omitted_name_is_left_alone(client, make_clinic, login):
     c = make_clinic()
     headers = login(c["admin"])
-    room_id = client.post(
-        "/api/v1/rooms", headers=headers, json={"room_number": "401", "floor": 4}
-    ).json()["id"]
+    room_id = client.post("/api/v1/rooms", headers=headers, json={"room_number": "401", "floor": 4}).json()[
+        "id"
+    ]
 
     renamed = client.patch(f"/api/v1/rooms/{room_id}", headers=headers, json={"room_number": " 401-xona "})
     assert renamed.status_code == 200, renamed.text

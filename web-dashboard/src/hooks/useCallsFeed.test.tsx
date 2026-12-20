@@ -297,6 +297,26 @@ describe('useCallsFeed', () => {
     expect(result.current.activeCalls.has(1)).toBe(true);
   });
 
+  test('a half-open socket is recycled once REST polling recovers from stale', async () => {
+    const { result } = renderHook(() => useCallsFeed('tok'));
+    await flush();
+    act(() => FakeSocket.all[0].open());
+    await flush();
+    expect(FakeSocket.all).toHaveLength(1);
+
+    getActiveCalls.mockRejectedValue(new Error('network'));
+    act(() => vi.advanceTimersByTime(15000));
+    await flush();
+    act(() => vi.advanceTimersByTime(15000));
+    await flush();
+    expect(result.current.connStatus).toBe('disconnected');
+
+    getActiveCalls.mockResolvedValue([]);
+    act(() => vi.advanceTimersByTime(5000));
+    await flush();
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
   test('unassigned-signal broadcasts are kept for an admin and dropped for a nurse', async () => {
     const signal = {
       id: 1,

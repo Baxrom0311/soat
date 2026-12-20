@@ -173,9 +173,13 @@ class _NurseCallAppState extends State<NurseCallApp> {
   void dispose() {
     _sessions.removeListener(_onSession);
     _settings.removeListener(_onSession);
+    _update.removeListener(_onSession);
     _watchRetry?.cancel();
     _push.dispose();
     _feed.dispose();
+    _sessions.dispose();
+    _settings.dispose();
+    _update.dispose();
     _api.close();
     super.dispose();
   }

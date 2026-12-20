@@ -8,6 +8,7 @@ enum class ConnectionStatus { CONNECTING, CONNECTED, DISCONNECTED, UNAUTHORIZED,
 object CallState {
     val activeCalls = MutableStateFlow<List<Call>>(emptyList())
     val status = MutableStateFlow(ConnectionStatus.CONNECTING)
+    val nurseName = MutableStateFlow<String?>(null)
 
     // null — ma'lumot hali yo'q yoki olib bo'lmadi; bunda ekranda hech narsa
     // ko'rsatilmaydi.

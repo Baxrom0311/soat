@@ -225,12 +225,18 @@ class UpdateService extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const String _fallbackUpdateUrl = 'https://nurcecall.boos.uz/download/app';
+
   /// The server answered 426 to an ordinary request: this build is below the
   /// minimum. Flips the state without ever raising the blocking screen over a
   /// session already in progress.
   void noteUpgradeRequired() {
     if (_status.state == UpdateState.blocked) return;
-    _status = UpdateStatus(UpdateState.blocked, note: _status.note, actionUrl: _status.actionUrl);
+    _status = UpdateStatus(
+      UpdateState.blocked,
+      note: _status.note,
+      actionUrl: _status.actionUrl.isNotEmpty ? _status.actionUrl : _fallbackUpdateUrl,
+    );
     notifyListeners();
   }
 

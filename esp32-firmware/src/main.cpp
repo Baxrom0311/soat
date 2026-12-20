@@ -484,7 +484,8 @@ String setupApName() {
     String base = String(SETUP_AP_NAME).substring(0, 27);
     return base + "-" + String(g_chipId).substring(8);
   }
-  return String("NurseCall-") + (g_provisioned ? g_deviceId : String(g_chipId));
+  String raw = String("NurseCall-") + (g_provisioned ? g_deviceId : String(g_chipId));
+  return raw.substring(0, 32);
 }
 
 // networkTask boshida bir marta chaqiriladi. WiFiManager BLOKLAMAYDIGAN rejimda:
@@ -558,9 +559,16 @@ bool serviceWiFi() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
+    static unsigned long lastNtpKickMs = 0;
     if (!timeConfigured) {
       timeConfigured = true;
+      lastNtpKickMs = millis();
       syncTimeWithNtp();
+    } else if (time(nullptr) < NTP_SANE_EPOCH && (millis() - lastNtpKickMs >= 60000UL)) {
+      // Initial NTP attempt timed out (e.g. WAN came up after WiFi): re-arm SNTP
+      // non-blockingly so TLS verification recovers without waiting for a reboot.
+      lastNtpKickMs = millis();
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
     }
     return false;
   }
@@ -896,13 +904,53 @@ void makePressId(char *out, size_t outSize) {
 // o'qimasdan rad etamiz; noma'lum uzunlik (chunked) bo'lsa odatdagidek o'qiladi.
 static const int MAX_RESPONSE_BYTES = 8192;
 
+// Caps heap growth even for chunked responses (where http.getSize() returns -1).
+class CappedResponseStream : public Stream {
+public:
+  String body;
+  bool overflow = false;
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+
+  size_t write(uint8_t b) override {
+    if (body.length() >= (unsigned int)MAX_RESPONSE_BYTES) {
+      overflow = true;
+      return 1;
+    }
+    body += (char)b;
+    return 1;
+  }
+
+  size_t write(const uint8_t *buffer, size_t size) override {
+    size_t remaining = body.length() < (unsigned int)MAX_RESPONSE_BYTES
+                           ? (unsigned int)MAX_RESPONSE_BYTES - body.length()
+                           : 0;
+    size_t take = size < remaining ? size : remaining;
+    if (take > 0) {
+      body.concat(reinterpret_cast<const char *>(buffer), take);
+    }
+    if (size > take) {
+      overflow = true;
+    }
+    return size;
+  }
+};
+
 String readCappedResponse(HTTPClient &http) {
   int len = http.getSize();
   if (len > MAX_RESPONSE_BYTES) {
     Serial.printf("OGOHLANTIRISH: server javobi juda katta (%d bayt), o'qilmadi.\n", len);
     return String();
   }
-  return http.getString();
+  CappedResponseStream sink;
+  http.writeToStream(&sink);
+  if (sink.overflow) {
+    Serial.printf("OGOHLANTIRISH: server javobi %d baytdan oshdi, rad etildi.\n", MAX_RESPONSE_BYTES);
+    return String();
+  }
+  return sink.body;
 }
 
 // ---- Tarmoq taski (core 0) ----

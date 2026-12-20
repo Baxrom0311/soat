@@ -133,7 +133,10 @@ jobs:
           cache: true
       - run: flutter pub get
         working-directory: mobile-flutter
-      - run: flutter analyze
+      # Info-level deprecations (material.dart in Flutter 3.50+, window_manager legacy
+      # bridge, firebase_messaging token API) stay visible as reminders without breaking CI;
+      # warnings and errors still fail the build.
+      - run: flutter analyze --no-fatal-infos
         working-directory: mobile-flutter
       - run: flutter test
         working-directory: mobile-flutter

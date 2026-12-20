@@ -106,10 +106,10 @@ private fun statusColor(status: ConnectionStatus): Color = when (status) {
     else -> NurseCallTokens.ColorDark.borderField
 }
 
-private fun getAgeStep(createdAtIso: String): Int {
-    val ms = System.currentTimeMillis() - runCatching {
+private fun getAgeStep(createdAtIso: String, nowMs: Long = System.currentTimeMillis()): Int {
+    val ms = nowMs - runCatching {
         java.time.Instant.parse(createdAtIso).toEpochMilli()
-    }.getOrDefault(System.currentTimeMillis())
+    }.getOrDefault(nowMs)
     val s = (ms / 1000).toInt().coerceAtLeast(0)
     return when {
         s < NurseCallTokens.Call.thresholdsSec[1] -> 1
@@ -155,10 +155,23 @@ fun CallMonitorScreen() {
     val status by CallState.status.collectAsState()
     val billing by CallState.billingNotice.collectAsState()
     val context = LocalContext.current
+    val flowNurseName by CallState.nurseName.collectAsState()
+    val nurseName = flowNurseName ?: AppPrefs.getNurseName(context)
     val scope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
     var ackError by remember { mutableStateOf<String?>(null) }
     var ackBusy by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+
+    // Re-evaluate call urgency colors every 15s even when the call list hasn't changed.
+    LaunchedEffect(calls.isNotEmpty()) {
+        if (!calls.isNotEmpty()) return@LaunchedEffect
+        nowMs = System.currentTimeMillis()
+        while (true) {
+            kotlinx.coroutines.delay(15_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
 
     // Ro'yxat o'zgarsa (chaqiruv yopildi yoki yangisi keldi) eski xato matni
     // endi shu ekranga tegishli emas.
@@ -263,7 +276,7 @@ fun CallMonitorScreen() {
                     } else {
                         if (calls.size == 1) {
                             val call = calls.first()
-                            val step = getAgeStep(call.createdAt)
+                            val step = getAgeStep(call.createdAt, nowMs)
                             val fill = NurseCallTokens.Call.fillsDark[step - 1]
 
                             Box(
@@ -358,7 +371,7 @@ fun CallMonitorScreen() {
                                 // qilgani shu nom bilan yoziladi — ya'ni "bu
                                 // soat hozir kimniki" degan savolning javobi
                                 // ekranda turishi kerak, qidirilmasligi emas.
-                                AppPrefs.getNurseName(context)?.let { who ->
+                                nurseName?.let { who ->
                                     Text(
                                         text = who,
                                         maxLines = 1,
@@ -411,7 +424,7 @@ fun CallMonitorScreen() {
                                     }
                                 } else {
                                     calls.forEach { call ->
-                                        val step = getAgeStep(call.createdAt)
+                                        val step = getAgeStep(call.createdAt, nowMs)
                                         val fill = NurseCallTokens.Call.fillsDark[step - 1]
                                         Chip(
                                             modifier = Modifier

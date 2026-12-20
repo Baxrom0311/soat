@@ -111,7 +111,7 @@
 .wall__sound-test {
   display: block;
   margin: 0 auto 8px;
-  border: 1px solid var(--border-field, #3A3F44);
+  border: 1px solid var(--color-border-field, #3A3F44);
   border-radius: 999px;
   padding: 4px 14px;
   font: inherit;

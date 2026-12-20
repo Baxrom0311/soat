@@ -1272,7 +1272,10 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
 
   /// Re-sends the session to the watch, for when it was out of range at sign-in.
   Future<void> _sendToWatch() async {
-    final token = widget.session?.accessToken;
+    final token = watchTokenFor(
+      accessToken: widget.session?.accessToken,
+      isGuest: widget.session?.isGuest ?? true,
+    );
     if (token == null || _sendingToWatch) return;
     setState(() => _sendingToWatch = true);
     final ok = await widget.wear.sendToken(token);
@@ -1298,11 +1301,13 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
     final p = Palette.of(context);
     final session = widget.session;
     final clinicDisplay = widget.clinicName ?? _clinicName;
-    final ringing = ringProblem(
-      pushEnabled: widget.settings.pushEnabled,
-      registrationFailed: widget.push.registrationFailed,
-      notif: _notif,
-    );
+    final ringing = (session?.isGuest ?? false)
+        ? null
+        : ringProblem(
+            pushEnabled: widget.settings.pushEnabled,
+            registrationFailed: widget.push.registrationFailed,
+            notif: _notif,
+          );
     return ListView(
       padding: const EdgeInsets.only(bottom: 24),
       children: [
@@ -1587,8 +1592,9 @@ class _ProfileTabState extends State<_ProfileTab> with WidgetsBindingObserver {
                   ],
                 ),
               ],
-              // A PC at the nurses' station has no watch to pair with.
-              if (!isDesktop) ...[
+              // A PC at the nurses' station has no watch to pair with, and a
+              // demo session must never overwrite a real nurse's watch token.
+              if (!isDesktop && !(session?.isGuest ?? false)) ...[
                 const SizedBox(height: 16),
                 _Section(
                   title: 'Palata soati',

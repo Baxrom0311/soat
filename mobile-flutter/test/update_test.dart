@@ -466,5 +466,16 @@ void stateMachineTests() {
       await s.check(force: true);
       expect(hits, 2);
     });
+
+    test('426 after an offline startup still provides a fallback update URL', () {
+      final s = UpdateService(
+        api: ApiClient(httpClient: MockClient((_) async => http.Response('', 500))),
+        settings: SettingsStore(),
+        identity: const AppIdentity(client: 'mobile-flutter', versionCode: 20),
+      );
+      s.noteUpgradeRequired();
+      expect(s.status.state, UpdateState.blocked);
+      expect(s.status.actionUrl, isNotEmpty);
+    });
   });
 }

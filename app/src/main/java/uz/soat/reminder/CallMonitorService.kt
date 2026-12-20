@@ -37,6 +37,7 @@ class CallMonitorService : Service() {
     // Muammo (aloqa yo'q / sessiya rad etilgan) bildirishnomasi holati.
     // Faqat poll sikli o'qiydi va yozadi.
     private var problemShown = false
+    private var problemKind: String? = null
     private var lastProblemBuzzAt: Long? = null
     private var networkCallbackRegistered = false
 
@@ -173,11 +174,26 @@ class CallMonitorService : Service() {
             // Token bor-yo'qligi so'rovdan OLDIN o'qiladi: "token bor edi, server
             // rad etdi" (hamshira bilmaydi — ogohlantirish kerak) bilan "hamshira
             // o'zi chiqdi" (ogohlantirish shart emas) shu bilan ajratiladi.
-            val hadToken = AppPrefs.getToken(applicationContext) != null
+            val requestToken = AppPrefs.getToken(applicationContext)
+            val hadToken = requestToken != null
             try {
                 val calls = ApiClient.fetchActiveCalls(applicationContext)
-                CallState.activeCalls.value = calls
-                CallState.status.value = ConnectionStatus.CONNECTED
+                // If the nurse signed out or swapped accounts via Bluetooth while the
+                // HTTP call was in flight, never apply the previous session's response.
+                val currentToken = AppPrefs.getToken(applicationContext)
+                if (currentToken != requestToken) {
+                    cancelAlerts(alreadyAlerted.toSet())
+                    alreadyAlerted.clear()
+                    if (currentToken == null) {
+                        CallState.status.value = ConnectionStatus.UNAUTHORIZED
+                        CallState.activeCalls.value = emptyList()
+                    } else {
+                        firstPollDone = false
+                        continue
+                    }
+                } else {
+                    CallState.activeCalls.value = calls
+                    CallState.status.value = ConnectionStatus.CONNECTED
 
                 val activeIds = calls.map { it.callId }.toSet()
                 if (firstPollDone) {
@@ -209,9 +225,10 @@ class CallMonitorService : Service() {
                 // Gisterezis: bitta tasodifiy muvaffaqiyat ogohlantirishni
                 // olib tashlamaydi (tebranib turgan Wi-Fi da u yo'qolib-paydo
                 // bo'lib turardi). Hech narsa ko'rsatilmagan bo'lsa darhol OK.
-                if (!problemShown || PollPolicy.shouldClearProblem(successes)) {
-                    clearProblem()
-                    setStatusText(STATUS_OK)
+                    if (!problemShown || PollPolicy.shouldClearProblem(successes)) {
+                        clearProblem()
+                        setStatusText(STATUS_OK)
+                    }
                 }
             } catch (e: UnauthorizedException) {
                 unauthorized = true
@@ -305,7 +322,7 @@ class CallMonitorService : Service() {
     private fun notifyProblem(title: String, text: String) {
         val now = SystemClock.elapsedRealtime()
         val buzz = PollPolicy.shouldBuzzProblem(lastProblemBuzzAt?.let { now - it })
-        if (problemShown && !buzz) return
+        if (problemShown && !buzz && problemKind == title) return
         try {
             val contentIntent = PendingIntent.getActivity(
                 this,
@@ -325,6 +342,7 @@ class CallMonitorService : Service() {
                 .build()
             getSystemService(NotificationManager::class.java).notify(PROBLEM_NOTIFICATION_ID, notification)
             problemShown = true
+            problemKind = title
             if (buzz) {
                 lastProblemBuzzAt = now
                 vibrate()
@@ -337,6 +355,7 @@ class CallMonitorService : Service() {
         // lastProblemBuzzAt ataylab saqlanadi: muammo tez qaytsa ham
         // PROBLEM_REBUZZ_MS dan tez-tez tebranmaydi.
         problemShown = false
+        problemKind = null
         try {
             getSystemService(NotificationManager::class.java).cancel(PROBLEM_NOTIFICATION_ID)
         } catch (_: Exception) {

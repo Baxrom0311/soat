@@ -70,9 +70,7 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(
-        () => _error = e.isUnauthorized || e.status == 400
-            ? 'Joriy parol noto‘g‘ri'
-            : e.message,
+        () => _error = e.status == 400 ? 'Joriy parol noto‘g‘ri' : e.message,
       );
     } catch (_) {
       if (!mounted) return;
